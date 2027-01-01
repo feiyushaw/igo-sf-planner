@@ -5,6 +5,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .evaluation import EvaluationTracker
+from .terminal_eval import evaluate_terminal, get_terminal_mode
 from .geometry import body_bounds_at, exact_obb_sat_gap_world, prep_world_obs, vehicle_box
 from .igo_v2_v5 import (
     C_DEF,
@@ -843,13 +844,39 @@ class MultiSatSolver:
         end_clear = 1.0 if x_end[0] >= last_vis_s else 0.05
         end_rt = max(0.0, (AD_RIGHT_TURN_DIV_L + 0.35) - x_end[1])
         valid = not reason
+        term_mode = get_terminal_mode(p) if (self.is_ego_solver and not brake) else 0
+        if term_mode == 0:
+            term_cost = 0.58 * end_clear * x_end[1] * x_end[1]
+            term_diag: Dict[str, Any] = {
+                "mode": 0, "terminalCost": round(term_cost, 4),
+                "jTail": 0.0, "vRes": 0.0, "bBrake": 0.0,
+                "brakeSafe": True, "brakeMinGap": round(mg, 3), "tailMinGap": round(mg, 3),
+                "terminalTail": [], "tailTGrid": [], "brakeCertTraj": [], "lyap": None,
+            }
+        else:
+            tr = evaluate_terminal(term_mode, x_end, w, b, lf, elapsed, end_clear, env, self, fast_mode=fast_mode)
+            term_cost = tr["terminal_cost"]
+            term_diag = {
+                "mode": tr["mode"],
+                "terminalCost": round(tr["terminal_cost"], 4),
+                "jTail": round(tr["j_tail"], 4),
+                "vRes": round(tr["v_res"], 4),
+                "bBrake": round(tr["b_brake"], 4),
+                "brakeSafe": bool(tr["brake_safe"]),
+                "brakeMinGap": round(tr["brake_min_gap"], 3) if (tr["brake_min_gap"] is not None and math.isfinite(tr["brake_min_gap"])) else None,
+                "tailMinGap": round(tr["tail_min_gap"], 3) if (tr["tail_min_gap"] is not None and math.isfinite(tr["tail_min_gap"])) else None,
+                "terminalTail": tr["terminal_tail"],
+                "tailTGrid": tr["tail_t_grid"],
+                "brakeCertTraj": tr["brake_cert_traj"],
+                "lyap": tr["lyap"],
+            }
         if not env.get("pass") and peer and peer.get("previousLimit") is not None and first and not brake:
             drop = max(0.0, peer["previousLimit"] - first["limit"] - 0.08)
             terms["followDrop"] = 40.0 * drop * drop
         terms.update({
             "duration": 0.55 * elapsed, "speed": 2.4 * v_loss_int, "steering": 1.8 * tv,
             "lateral": 0.40 * lat_travel, "centering": 0.24 * l2_clear_int,
-            "terminal": 0.58 * end_clear * x_end[1] * x_end[1], "turnUse": 2.4 * rturn_int,
+            "terminal": term_cost, "turnUse": 2.4 * rturn_int,
             "turnEnd": 1.8 * end_rt * end_rt, "ay": 0.35 * ay_int,
             "peak": ((3.0 if env.get("approach") else 0.0) + (8.0 if env.get("robust") else 0.0)) * ((peak / p["ay_max"]) ** 2),
             "gapRisk": 4.5 * risk(mg, m["obsSpan"], p["v_cruise"], 0.0, m),
@@ -861,6 +888,7 @@ class MultiSatSolver:
             "X": X, "U": U, "tGrid": t_grid, "minGap": mg, "curb": mc,
             "forecastLoss": terms["uncertainty"] + terms["pressure"] + terms["noiseAccel"] + terms["noiseJerk"],
             "interactionLoss": interaction_loss, "terms": terms, "laneTerms": {},
+            "terminalDiag": term_diag,
             "branchScore": total_j, "peak": peak, "tv": tv, "latTravel": lat_travel,
             "env": env, "first": first, "elapsed": elapsed,
             "diag": {"fail": fail, "minGap": min_gap_ev, "minCurb": min_curb_ev, "peakAy": peak_ay_ev},

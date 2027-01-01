@@ -12,7 +12,7 @@ class TestWorkbenchParity(unittest.TestCase):
     def test_metadata_counts(self) -> None:
         self.assertEqual(len(CONTROLLERS), 4)
         self.assertEqual(len(ALL_PRESETS), 33)
-        self.assertEqual(len(PARAMS_DEF), 67)
+        self.assertEqual(len(PARAMS_DEF), 70)
 
     def test_all_four_controllers(self) -> None:
         for ctrl in ("multi_sat_fwd", "ilqr_satfwd", "ilqr_hardclip", "satfwd_cbf"):
@@ -113,8 +113,26 @@ class TestWorkbenchParity(unittest.TestCase):
         init_data = json.loads(get_raw("/api/init").decode("utf-8"))
         self.assertEqual(len(init_data["presets"]), 33)
         self.assertEqual(len(init_data["controllers"]), 4)
-        self.assertEqual(len(init_data["paramsDef"]), 67)
+        self.assertEqual(len(init_data["paramsDef"]), 70)
         seq0 = init_data["recs"][-1]["seq"]
+        self.assertIn("snapshot", init_data["recs"][-1])
+
+        # Plan packet endpoint (Route 1 + Route 2)
+        pkt = json.loads(get_raw("/api/plan_packet").decode("utf-8"))
+        self.assertIn("egoTraj", pkt)
+        self.assertIn("interactiveAgents", pkt)
+        self.assertIn("terminalDiag", pkt)
+
+        # Route-2 terminal mode switch via API (0 -> 3)
+        st_m3 = post_json("/api/param", {"key": "igo_terminal_mode", "val": 3, "reset": True})
+        self.assertTrue(st_m3["didReset"])
+        self.assertEqual(st_m3["params"]["igo_terminal_mode"], 3)
+        pkt3 = json.loads(get_raw("/api/plan_packet").decode("utf-8"))
+        self.assertEqual(pkt3["terminalDiag"]["mode"], 3)
+        self.assertGreater(len(pkt3["terminalDiag"]["terminalTail"]), 1)
+        # Switch back to mode 0 for fast remaining API checks
+        post_json("/api/param", {"key": "igo_terminal_mode", "val": 0, "reset": True})
+        seq0 = state.engine._rec_seq
 
         # Incremental step with external force
         step_data = post_json(

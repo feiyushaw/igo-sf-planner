@@ -63,6 +63,10 @@ def dispatch_request(
                 with state.lock:
                     payload = state.engine.serialize_state(include_meta=False, since_seq=since_seq)
                 return _json_response(payload)
+            if path == "/api/plan_packet":
+                with state.lock:
+                    payload = state.engine.get_plan_packet()
+                return _json_response(payload)
             if path == "/api/health":
                 return _json_response({"ok": True})
             return _json_response({"error": f"Unknown GET route: {path}"}, HTTPStatus.NOT_FOUND)

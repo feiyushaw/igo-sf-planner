@@ -94,6 +94,9 @@ PARAMS_DEF: List[Dict[str, Any]] = [
     {"layer": "method", "key": "igo_route_sequence", "label": "导航连续换道 V4", "code": "0关闭/1只观察/2启用", "min": 0, "max": 2, "step": 1, "val": 2},
     {"layer": "method", "key": "igo_guidance", "label": "道路引导分解 V5", "code": "0关闭/1只观察/2启用", "min": 0, "max": 2, "step": 1, "val": 2},
     {"layer": "method", "key": "igo_bay_use", "label": "虚线区临时占用", "code": "0禁用/1有条件允许", "min": 0, "max": 1, "step": 1, "val": 0},
+    {"layer": "method", "key": "igo_terminal_mode", "label": "终端前推与代价模式", "code": "0原版/1Qf/2前推/3三层", "min": 0, "max": 3, "step": 1, "val": 0},
+    {"layer": "method", "key": "term_tail_sec", "label": "终端标称前推时长", "code": "T_tail s", "min": 0.5, "max": 4.0, "step": 0.25, "val": 2.0},
+    {"layer": "method", "key": "term_beta", "label": "终端尾段折扣率", "code": "β_tail", "min": 0.0, "max": 0.40, "step": 0.02, "val": 0.10},
     {"layer": "method", "key": "eval_gain", "label": "IGO 评价记忆强度（0 关闭）", "code": "增益", "min": 0, "max": 0.6, "step": 0.05, "val": 0.25},
     {"layer": "method", "key": "eval_time", "label": "各评价项响应时间倍率", "code": "倍", "min": 0.5, "max": 3.0, "step": 0.1, "val": 1.0},
     {"layer": "method", "key": "ego_aggr", "label": "Ego 激进指数（0 礼让 / 1 争先）", "code": "αE", "min": 0, "max": 1, "step": 0.05, "val": 0.2},
@@ -164,7 +167,7 @@ FLOW_KEYS = [d["key"] for d in PARAMS_DEF if d["key"].startswith("flow_")]
 
 INIT_PARAM_KEYS = {
     "igo_moderation", "igo_focus", "igo_weave_focus", "igo_route_sequence",
-    "igo_guidance", "igo_bay_use", "a_0", "nav_right", "nav_s", "nav_gap",
+    "igo_guidance", "igo_bay_use", "igo_terminal_mode", "a_0", "nav_right", "nav_s", "nav_gap",
     "nav_exit", "flow_seed", "aggr_seed", "peer_s", "peer_v",
     "l_0", "psi_0", "kap_0", "v_0",
 }

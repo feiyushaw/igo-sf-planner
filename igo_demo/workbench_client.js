@@ -188,12 +188,74 @@
   let simData = [];
   let lastSeq = -1;
   let viewIdx = 0;
+  let horizonTau = 0.0;
   let hoverIdx = null;
   let playing = true;
   let showObs = true;
   let speedMul = 1.0;
   let stepInFlight = false;
   let requestEpoch = 0;
+
+  function interpTrajAtTau(X, tGrid, tau) {
+    if (!X || !X.length || !tGrid || !tGrid.length) return null;
+    const n = Math.min(X.length, tGrid.length);
+    if (n === 1 || tau <= tGrid[0]) return X[0].slice();
+    if (tau >= tGrid[n - 1]) return X[n - 1].slice();
+    let lo = 0, hi = n - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (tGrid[mid] <= tau) lo = mid; else hi = mid;
+    }
+    const dt = tGrid[hi] - tGrid[lo];
+    const u = dt > 1e-9 ? clampVal((tau - tGrid[lo]) / dt, 0, 1) : 0;
+    const a = X[lo], b = X[hi];
+    return a.map((v, j) => v + u * ((b[j] ?? v) - v));
+  }
+
+  function getViewContext(rec) {
+    const isHist = viewIdx < simData.length - 1;
+    const snap = rec?.snapshot || null;
+    if (isHist && snap) {
+      const best = snap.egoTraj?.length ? {
+        branchId: snap.manifoldSummary?.branchId || 'IGO-μ',
+        valid: snap.manifoldSummary?.valid ?? true,
+        rejectReason: snap.manifoldSummary?.rejectReason || '',
+        branchScore: snap.manifoldSummary?.branchScore ?? 0,
+        X: snap.egoTraj,
+        tGrid: snap.egoTGrid || [],
+        env: snap.candidates?.[0]?.env || { brake: false, decel: false, predictNoise: false, p: {} },
+        channels: adPlanner.lastPlan?.best?.channels || null,
+        terminalDiag: snap.terminalDiag || null,
+        terms: snap.costTerms || {},
+      } : null;
+      return {
+        isHist: true,
+        obstacles: snap.obstacles || adObsState.list,
+        plan: best ? { solveMs: snap.manifoldSummary?.solveMs ?? 0, sSight: snap.manifoldSummary?.sSight ?? 50, best, candidates: snap.candidates || [best] } : null,
+        interactiveAgents: snap.interactiveAgents || [],
+        terminalDiag: snap.terminalDiag || null,
+        costTerms: snap.costTerms || {},
+      };
+    }
+    return {
+      isHist: false,
+      obstacles: snap?.obstacles || adObsState.list,
+      plan: adPlanner.lastPlan,
+      interactiveAgents: snap?.interactiveAgents || [],
+      terminalDiag: snap?.terminalDiag || adPlanner.lastPlan?.best?.terminalDiag || null,
+      costTerms: snap?.costTerms || adPlanner.lastPlan?.best?.terms || {},
+    };
+  }
+
+  function getHorizonBounds(ctxView) {
+    const best = ctxView?.plan?.best;
+    const mainT = best?.tGrid?.length ? best.tGrid[best.tGrid.length - 1] : 0;
+    const td = ctxView?.terminalDiag;
+    const tailT = td?.tailTGrid?.length ? td.tailTGrid[td.tailTGrid.length - 1] : mainT;
+    const agentT = ctxView?.interactiveAgents?.[0]?.tGrid?.length ? ctxView.interactiveAgents[0].tGrid[ctxView.interactiveAgents[0].tGrid.length - 1] : 0;
+    const maxTau = Math.max(mainT, tailT, agentT, 0);
+    return { mainT, maxTau };
+  }
 
   const isFollowScene = () => FOLLOW_SCENES.has(adObsState.mode);
   const independentMode = () => INDEPENDENT_SCENES.has(adObsState.mode);
@@ -769,9 +831,11 @@
     }
     ctx.textAlign = 'left';
 
-    // 2. Rotated World-Frame OBB Obstacles
+    // 2. Rotated World-Frame OBB Obstacles (uses frozen snapshot when inspecting history!)
+    const viewCtx = getViewContext(rec);
+    const obsListRender = viewCtx.obstacles || adObsState.list;
     const margin = adObsState.safeMargin ?? 0.65;
-    adObsState.list.forEach((obs) => {
+    obsListRender.forEach((obs) => {
       const wObs = adRoadCache.frenetToWorld(obs.s, obs.l, (obs.yawDeg * Math.PI) / 180.0);
       const [ox, oy] = worldToScreen(wObs.X, wObs.Y);
       if (ox < -120 || ox > W + 120 || oy < -120 || oy > H + 120) return;
@@ -845,8 +909,9 @@
       ctx.stroke();
     }
 
-    // 4. Candidate Fan + Speed-Colored Winning Trajectory (or CBF Ref)
-    const plan = adPlanner.lastPlan;
+    // 4. Candidate Fan + Speed-Colored Winning Trajectory (or CBF Ref) + Route-2 Tail & Brake Cert
+    const plan = viewCtx.plan;
+    const termDiag = viewCtx.terminalDiag || plan?.best?.terminalDiag || null;
     if (plan && plan.candidates && plan.best?.X?.length) {
       const best = plan.best;
       const bestRef = best.env?.p?.turnAt ? (turnRoad.ensure('nav_turn', best.env.p.turnAt, sPos), turnRoad) : ref;
@@ -915,6 +980,46 @@
       ctx.font = 'bold 9.5px "DejaVu Sans Mono", monospace';
       ctx.fillText(`★ ${displayText(best.branchId)} (v→${bestEnd[2].toFixed(1)})`, bestEx + 6, bestEy + 3);
       ctx.restore();
+
+      // Route-2 Layer 2: Nominal Saturation-Forwarding Terminal Tail (purple dash-dot)
+      if (termDiag?.terminalTail?.length > 1) {
+        const tail = termDiag.terminalTail;
+        ctx.save();
+        ctx.strokeStyle = '#7c3aed';
+        ctx.lineWidth = 2.4;
+        ctx.setLineDash([7, 3, 2, 3]);
+        ctx.beginPath();
+        for (let i = 0; i < tail.length; i++) {
+          const [tx, ty] = f2s(tail[i][0], tail[i][1], bestRef);
+          if (i === 0) ctx.moveTo(tx, ty); else ctx.lineTo(tx, ty);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const tEnd = tail[tail.length - 1];
+        const [tex, tey] = f2s(tEnd[0], tEnd[1], bestRef);
+        ctx.fillStyle = '#7c3aed';
+        ctx.beginPath(); ctx.arc(tex, tey, 3.2, 0, Math.PI * 2); ctx.fill();
+        ctx.font = 'bold 8.5px "DejaVu Sans Mono", monospace';
+        ctx.fillText(`Tail (V_res=${(termDiag.vRes ?? 0).toFixed(2)})`, tex + 5, tey + 3);
+        ctx.restore();
+      }
+
+      // Route-2 Layer 1: Braking-Invariant Safety Gate Trajectory (crimson dotted)
+      if (termDiag?.brakeCertTraj?.length > 1) {
+        const bct = termDiag.brakeCertTraj;
+        ctx.save();
+        ctx.strokeStyle = termDiag.brakeSafe === false ? '#dc2626' : 'rgba(220, 38, 38, 0.58)';
+        ctx.lineWidth = termDiag.brakeSafe === false ? 2.4 : 1.5;
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        for (let i = 0; i < bct.length; i++) {
+          const [bx, by] = f2s(bct[i][0], bct[i][1], bestRef);
+          if (i === 0) ctx.moveTo(bx, by); else ctx.lineTo(bx, by);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
     } else if (currentCtrl === 'satfwd_cbf' && cbfRefPts && cbfRefPts.length > 1) {
       ctx.strokeStyle = 'rgba(124, 58, 237, 0.72)'; ctx.lineWidth = 2.1; ctx.setLineDash([4, 4]);
       ctx.beginPath();
@@ -1013,8 +1118,127 @@
       ctx.fillText('Agent', px, py + pxPerM * 1.0 + 9); ctx.restore();
     }
 
+    // Route-1: Published Interactive Agent Expected Trajectory + Conflict Window Highlight
+    if (viewCtx.interactiveAgents && viewCtx.interactiveAgents.length) {
+      for (const ag of viewCtx.interactiveAgents) {
+        const expPts = ag.expectedStates || [];
+        const tg = ag.tGrid || [];
+        if (expPts.length > 1) {
+          ctx.save();
+          ctx.strokeStyle = '#0891b2';
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          for (let i = 0; i < expPts.length; i++) {
+            const [ax, ay] = f2s(expPts[i][0], expPts[i][1]);
+            if (i === 0) ctx.moveTo(ax, ay); else ctx.lineTo(ax, ay);
+          }
+          ctx.stroke();
+          // Highlight conflict window in bright amber
+          if (Array.isArray(ag.conflictWindow) && ag.conflictWindow.length === 2 && tg.length === expPts.length) {
+            const [cw0, cw1] = ag.conflictWindow;
+            ctx.strokeStyle = '#f59e0b';
+            ctx.lineWidth = 4.2;
+            ctx.beginPath();
+            let startedCw = false;
+            for (let i = 0; i < expPts.length; i++) {
+              if (tg[i] >= cw0 - 1e-6 && tg[i] <= cw1 + 1e-6) {
+                const [ax, ay] = f2s(expPts[i][0], expPts[i][1]);
+                if (!startedCw) { ctx.moveTo(ax, ay); startedCw = true; } else ctx.lineTo(ax, ay);
+              }
+            }
+            if (startedCw) ctx.stroke();
+          }
+          const lastP = expPts[expPts.length - 1];
+          const [lx, ly] = f2s(lastP[0], lastP[1]);
+          ctx.fillStyle = '#0e7490';
+          ctx.font = 'bold 8.5px "DejaVu Sans Mono", monospace';
+          ctx.fillText(`Pub:${ag.role} P_y=${Math.round((ag.yieldProb ?? 0) * 100)}%`, lx + 4, ly - 4);
+          ctx.restore();
+        }
+      }
+    }
+
     if (showObs) drawEgo(sPos, lObs, epsiObs, 0, true);
     drawEgo(sPos, l, epsi, Math.atan(Sample_Spec.wheelbase * kap), false);
+
+    // Route-1 + Route-2 Inner Horizon Scrubber (τ > 0): Lookahead OBB Ghosts for Ego & Published Agents
+    if (horizonTau > 1e-4 && plan?.best?.X?.length) {
+      const best = plan.best;
+      const bestRef = best.env?.p?.turnAt ? (turnRoad.ensure('nav_turn', best.env.p.turnAt, sPos), turnRoad) : ref;
+      const mainT = best.tGrid?.length ? best.tGrid[best.tGrid.length - 1] : 0;
+      let egoLook = null;
+      let inTail = false;
+      if (horizonTau <= mainT + 1e-6 || !termDiag?.terminalTail?.length) {
+        egoLook = interpTrajAtTau(best.X, best.tGrid || [], horizonTau);
+      } else {
+        egoLook = interpTrajAtTau(termDiag.terminalTail, termDiag.tailTGrid || [], horizonTau);
+        inTail = true;
+      }
+      const drawLookaheadObb = (sL, lL, eL, roadObj, strokeCol, fillCol, tagTxt) => {
+        const wPose = roadObj.frenetToWorld(sL, lL, eL);
+        const xBack = -Sample_Spec.rearOverhang, xFront = Sample_Spec.frontReach, halfW = Sample_Spec.wid * 0.5;
+        const c = Math.cos(wPose.yaw), sn = Math.sin(wPose.yaw);
+        const pt = (lx, ly) => worldToScreen(wPose.X + lx * c - ly * sn, wPose.Y + lx * sn + ly * c);
+        const corners = [pt(xBack, -halfW), pt(xFront, -halfW), pt(xFront, halfW), pt(xBack, halfW)];
+        ctx.save();
+        ctx.beginPath(); ctx.moveTo(corners[0][0], corners[0][1]);
+        for (let i = 1; i < 4; i++) ctx.lineTo(corners[i][0], corners[i][1]);
+        ctx.closePath();
+        ctx.fillStyle = fillCol; ctx.strokeStyle = strokeCol;
+        ctx.lineWidth = 2.0; ctx.setLineDash([5, 3]);
+        ctx.fill(); ctx.stroke(); ctx.setLineDash([]);
+        if (tagTxt) {
+          const [cx, cy] = pt(Sample_Spec.comOffset, 0);
+          ctx.fillStyle = strokeCol;
+          ctx.font = 'bold 9px "DejaVu Sans Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(tagTxt, cx, cy - pxPerM * 1.15 - 4);
+        }
+        ctx.restore();
+        return pt(Sample_Spec.comOffset, 0);
+      };
+
+      let egoGhostCenter = null;
+      if (egoLook) {
+        const eYaw = egoLook.length > 4 ? egoLook[4] : 0;
+        egoGhostCenter = drawLookaheadObb(
+          egoLook[0], egoLook[1], eYaw, bestRef,
+          inTail ? '#7c3aed' : '#0f766e',
+          inTail ? 'rgba(124, 58, 237, 0.22)' : 'rgba(15, 118, 110, 0.22)',
+          `Ego(τ=${horizonTau.toFixed(2)}s${inTail ? '·Tail' : ''})`
+        );
+      }
+
+      if (viewCtx.interactiveAgents?.length) {
+        for (const ag of viewCtx.interactiveAgents) {
+          const agSt = interpTrajAtTau(ag.expectedStates || [], ag.tGrid || [], horizonTau);
+          if (agSt) {
+            const agCenter = drawLookaheadObb(
+              agSt[0], agSt[1], agSt[4] || 0, adRoadCache,
+              '#0891b2', 'rgba(8, 145, 178, 0.22)',
+              `Agent(τ=${horizonTau.toFixed(2)}s)`
+            );
+            if (egoGhostCenter && agCenter && egoLook) {
+              const dCen = Math.hypot(egoLook[0] - agSt[0], egoLook[1] - agSt[1]);
+              ctx.save();
+              ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 1.4; ctx.setLineDash([3, 3]);
+              ctx.beginPath(); ctx.moveTo(egoGhostCenter[0], egoGhostCenter[1]); ctx.lineTo(agCenter[0], agCenter[1]); ctx.stroke();
+              ctx.setLineDash([]);
+              ctx.fillStyle = '#b45309'; ctx.font = 'bold 9px "DejaVu Sans Mono", monospace';
+              ctx.fillText(`Δ=${dCen.toFixed(1)}m`, 0.5 * (egoGhostCenter[0] + agCenter[0]) + 4, 0.5 * (egoGhostCenter[1] + agCenter[1]) - 3);
+              ctx.restore();
+            }
+          }
+          // Faint modal ghosts at τ
+          for (let m = 0; m < (ag.modalPaths || []).length; m++) {
+            const mp = interpTrajAtTau(ag.modalPaths[m], ag.tGrid || [], horizonTau);
+            if (mp) {
+              drawLookaheadObb(mp[0], mp[1], mp[3] || 0, adRoadCache, 'rgba(13, 148, 136, 0.35)', 'rgba(13, 148, 136, 0.05)', '');
+            }
+          }
+        }
+      }
+    }
 
     // 6. Steering Gauge
     drawSampleSteeringWheelGauge(ctx, W, H, kap);
@@ -1243,6 +1467,28 @@
     const scrubber = document.getElementById('timeScrubber');
     scrubber.max = Math.max(0, simData.length - 1);
     scrubber.value = viewIdx;
+
+    // Update inner horizon scrubber (τ) bounds & readout
+    const viewCtx = getViewContext(rec);
+    const { mainT, maxTau } = getHorizonBounds(viewCtx);
+    const hScrub = document.getElementById('horizonScrubber');
+    const hBadge = document.getElementById('horizonBadge');
+    const hRead = document.getElementById('horizonReadout');
+    if (hScrub) {
+      const stepsMax = Math.max(1, Math.round(maxTau * 20));
+      hScrub.max = stepsMax;
+      if (horizonTau > maxTau) horizonTau = maxTau;
+      hScrub.value = Math.round(horizonTau * 20);
+      hBadge.textContent = `τ=${horizonTau.toFixed(2)}s`;
+      if (horizonTau <= 1e-4) {
+        hRead.textContent = `前瞻上限 ${maxTau.toFixed(1)}s`;
+      } else {
+        const inTail = horizonTau > mainT + 1e-6 && Boolean(viewCtx.terminalDiag?.terminalTail?.length);
+        const ag0 = viewCtx.interactiveAgents?.[0];
+        const inCw = ag0?.conflictWindow && horizonTau >= ag0.conflictWindow[0] && horizonTau <= ag0.conflictWindow[1];
+        hRead.textContent = `${inTail ? '终端尾段' : '主规划段'}${inCw ? ' · ⚠冲突窗' : ''}`;
+      }
+    }
 
     const ay = rec.s[2] * rec.s[2] * rec.s[5];
     const swDeg = sampleSteerWheelDeg(rec.s[5]);
@@ -1857,7 +2103,8 @@
         if (d.key === 'psi_0') d = { ...d, step: 0.1 };
         if (d.key === 'l_0') d = { ...d, step: 0.01 };
       }
-      if (['igo_moderation', 'igo_focus', 'igo_weave_focus', 'igo_route_sequence', 'igo_guidance', 'igo_bay_use'].includes(d.key)) return;
+      if (['igo_moderation', 'igo_focus', 'igo_weave_focus', 'igo_route_sequence', 'igo_guidance', 'igo_bay_use', 'igo_terminal_mode'].includes(d.key)) return;
+      if ((d.key === 'term_tail_sec' || d.key === 'term_beta') && (currentCtrl !== 'multi_sat_fwd' || getModeNum('igo_terminal_mode', 0, 3) < 2)) return;
       if (d.key.startsWith('eval_') && currentCtrl !== 'multi_sat_fwd') return;
       if (d.key.startsWith('nav_') && !isFollowScene()) return;
       if (d.key.startsWith('think_') && !independentMode()) return;
@@ -1899,12 +2146,71 @@
     });
   }
 
+  function syncTermUI() {
+    const box = document.getElementById('igoTermBox');
+    if (!box) return;
+    const visible = currentCtrl === 'multi_sat_fwd';
+    box.hidden = !visible;
+    if (!visible) return;
+    const mode = getModeNum('igo_terminal_mode', 0, 3);
+    document.querySelectorAll('#igoTermGroup .mod-btn').forEach((btn) => {
+      const selected = Number(btn.dataset.termMode) === mode;
+      btn.classList.toggle('active', selected);
+      btn.setAttribute('aria-pressed', String(selected));
+    });
+  }
+  function updateTermDiagnostics() {
+    const box = document.getElementById('igoTermBox');
+    if (!box) return;
+    const visible = currentCtrl === 'multi_sat_fwd';
+    box.hidden = !visible;
+    if (!visible) return;
+    const rec = simData[viewIdx];
+    const viewCtx = getViewContext(rec);
+    const td = viewCtx.terminalDiag;
+    const viewTag = document.getElementById('igoTermViewTag');
+    viewTag.textContent = viewCtx.isHist && rec ? `冻结回看 t=${rec.t.toFixed(2)}s` : '实时';
+    viewTag.classList.toggle('hist', viewCtx.isHist);
+
+    const cEl = document.getElementById('igoTermCost');
+    const lEl = document.getElementById('igoTermLyap');
+    const bEl = document.getElementById('igoTermBrake');
+    const diagEl = document.getElementById('igoTermDiag');
+    if (!td) {
+      cEl.textContent = '--'; lEl.textContent = '--'; bEl.textContent = '--';
+      diagEl.textContent = '等待 IGO-SF 终端与交互轨迹发布诊断';
+      return;
+    }
+    const modeLabels = ['0 原版', '1 二次型Qf', '2 前推+Lyap', '3 完整三层'];
+    cEl.textContent = `${(td.terminalCost ?? 0).toFixed(2)} / ${(td.jTail ?? 0).toFixed(2)}`;
+    lEl.textContent = `${(td.vRes ?? 0).toFixed(3)}`;
+    bEl.textContent = td.mode === 3 ? (td.brakeSafe ? 'SAFE ✓' : `FAIL (${(td.bBrake ?? 0).toFixed(0)})`) : '未启用';
+    bEl.style.color = td.mode === 3 ? (td.brakeSafe ? '#0f766e' : '#dc2626') : '#64748b';
+
+    const lines = [];
+    const ly = td.lyap;
+    lines.push(`路线2 · ${modeLabels[td.mode] || td.mode} · J_term=${(td.terminalCost ?? 0).toFixed(3)} (Tail=${(td.jTail ?? 0).toFixed(3)}, V_res=${(td.vRes ?? 0).toFixed(3)}, B_brk=${(td.bBrake ?? 0).toFixed(1)})`);
+    if (ly) {
+      lines.push(`前推坐标 · y1=${ly.y1.toFixed(3)} y2=${ly.y2.toFixed(3)} y3=${ly.y3.toFixed(3)} (lat=${ly.v_lat.toFixed(3)} lon=${ly.v_lon.toFixed(3)})`);
+    }
+    if (viewCtx.interactiveAgents?.length) {
+      const ag = viewCtx.interactiveAgents[0];
+      const cwTxt = ag.conflictWindow ? `[${ag.conflictWindow[0].toFixed(1)}, ${ag.conflictWindow[1].toFixed(1)}]s` : '无冲突';
+      const resTxt = ag.predResidual != null ? `${ag.predResidual.toFixed(2)}m` : '--';
+      lines.push(`路线1 · 发布他车(${ag.mode === 'cooperative' ? '双IGO协作' : ag.modalPaths.length + '模态非协作'}) 角色=${ag.role} P_yield=${Math.round((ag.yieldProb ?? 0) * 100)}%`);
+      lines.push(`交互指标 · 最小净距=${(ag.minObbGap ?? 0).toFixed(2)}m · 冲突窗=${cwTxt} · J_inter=${(ag.interactionCost ?? 0).toFixed(2)} · 预测残差=${resTxt}`);
+    } else {
+      lines.push(`路线1 · 单车模式 · 帧快照已冻结 (${(viewCtx.obstacles || []).length} 障碍 · 支持 t×τ 双轴回看)`);
+    }
+    diagEl.textContent = lines.join('\n');
+  }
+
   function renderAllLayerParams() {
     renderLayerGroup('methodParams', 'method');
     renderLayerGroup('ctrlParams', 'ctrl');
     renderLayerGroup('sensorParams', 'sensor');
     renderLayerGroup('plantParams', 'plant');
-    syncModerationUI(); syncFocusUI(); syncWeaveUI(); syncRouteUI(); syncGuidanceUI();
+    syncModerationUI(); syncFocusUI(); syncWeaveUI(); syncRouteUI(); syncGuidanceUI(); syncTermUI();
   }
 
   function renderScopeHeaders() {
@@ -1931,6 +2237,7 @@
     updateWeaveDiagnostics();
     updateRouteDiagnostics();
     updateGuidanceDiagnostics();
+    updateTermDiagnostics();
     const { ctx, w, h } = fitCanvas(document.getElementById('stageCanvas'));
     const trailStart = Math.max(0, viewIdx - 90);
     drawStage(ctx, w, h, simData[viewIdx], params, simData.slice(trailStart, viewIdx + 1));
@@ -1984,7 +2291,7 @@
         viewIdx = Math.max(0, simData.length - 1);
       }
     }
-    syncModerationUI(); syncFocusUI(); syncWeaveUI(); syncRouteUI(); syncGuidanceUI();
+    syncModerationUI(); syncFocusUI(); syncWeaveUI(); syncRouteUI(); syncGuidanceUI(); syncTermUI();
     updatePlayUI();
     redrawAll();
   }
@@ -2050,13 +2357,22 @@
       postApi('/api/param', { key: 'igo_bay_use', val: bay, reset: true }, true);
     });
   });
+  document.querySelectorAll('#igoTermGroup .mod-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const mode = clampVal(Number(btn.dataset.termMode), 0, 3);
+      if (mode === getModeNum('igo_terminal_mode', 0, 3)) return;
+      horizonTau = 0.0;
+      await postApi('/api/param', { key: 'igo_terminal_mode', val: mode, reset: true }, true);
+      renderLayerGroup('methodParams', 'method');
+    });
+  });
 
   // ---- Transport, Force & Obstacle Controls ----
   document.getElementById('chkShowObs').addEventListener('change', (e) => { showObs = e.target.checked; redrawAll(); });
   document.getElementById('speedSelect').addEventListener('change', (e) => { speedMul = parseFloat(e.target.value) || 1.0; });
   document.getElementById('btnPlayPause').addEventListener('click', () => {
     playing = !playing;
-    if (playing) viewIdx = Math.max(0, simData.length - 1);
+    if (playing) { viewIdx = Math.max(0, simData.length - 1); horizonTau = 0.0; }
     updatePlayUI(); redrawAll();
   });
   document.getElementById('btnStep').addEventListener('click', async () => {
@@ -2306,6 +2622,15 @@
     playing = false;
     viewIdx = Math.min(simData.length - 1, parseInt(e.target.value, 10) || 0);
     updatePlayUI(); redrawAll();
+  });
+  document.getElementById('horizonScrubber').addEventListener('input', (e) => {
+    playing = false;
+    horizonTau = (parseInt(e.target.value, 10) || 0) / 20.0;
+    updatePlayUI(); redrawAll();
+  });
+  document.getElementById('btnHorizonZero').addEventListener('click', () => {
+    horizonTau = 0.0;
+    redrawAll();
   });
 
   for (let i = 0; i < 4; i++) {

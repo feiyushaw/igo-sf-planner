@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from .geometry import exact_obb_sat_gap_world, prep_world_obs, state_box
 from .ilqr_spatial import eval_emergency_stop_profile, eval_ilqr_ctrl, solve_spatial_dual_loop
+from .interactive_pub import build_plan_snapshot, publish_interactive_agents
 from .multi_sat import MultiSatSolver
 from .pair import (
     local_decision,
@@ -89,6 +90,12 @@ class WorkbenchEngine:
         self.sim_data: List[Dict[str, Any]] = []
         self._rec_seq: int = 0
         self.ext_force: Optional[Dict[str, float]] = None  # {"fx": .., "fy": .., "mag": .., "angle": ..}
+        self._pub_plan_step: int = -999
+        self._published_agents: List[Dict[str, Any]] = []
+        self._prev_published_agents: List[Dict[str, Any]] = []
+        self._prev_published_t: float = 0.0
+        self._cached_plan_key: Any = None
+        self._cached_plan_ui: Optional[Dict[str, Any]] = None
 
         self.ad_multi_sat = MultiSatSolver(
             get_runtime=lambda: self.rt,
@@ -649,11 +656,66 @@ class WorkbenchEngine:
             "plan": None if is_local else [[pt[0], pt[1]] for idx, pt in enumerate(self.pair["memo"]["lastPlan"]["best"]["X"]) if idx % 4 == 0],
         }
 
+    def _refresh_published_agents(self) -> List[Dict[str, Any]]:
+        lp = self.ad_planner.get("lastPlan")
+        lp_step = int(self.ad_planner.get("lastPlanStep", -999))
+        if not lp or not self.pair:
+            self._published_agents = []
+            return self._published_agents
+        if self._pub_plan_step == lp_step and self._published_agents:
+            return self._published_agents
+        dt_since = max(0.0, self.rt["t"] - self._prev_published_t) if self._prev_published_agents else 0.0
+        act_delay = float(self.params.get("act_delay_ms", 0.0)) * 0.001
+        agents = publish_interactive_agents(
+            lp["best"],
+            self.pair,
+            self.ad_planner.get("peer"),
+            self.params,
+            self.ego_road(),
+            act_delay_sec=act_delay,
+            prev_published=self._prev_published_agents,
+            dt_since_prev=dt_since,
+        )
+        self._prev_published_agents = agents
+        self._prev_published_t = self.rt["t"]
+        self._published_agents = agents
+        self._pub_plan_step = lp_step
+        return agents
+
     def _push_sample(self, act_real: Sequence[float]) -> None:
         lp = self.ad_planner.get("lastPlan")
         ch = (lp["best"].get("channels") if lp else None) or {}
         is_igo = self.current_ctrl == "multi_sat_fwd"
         self._rec_seq += 1
+        plan_ui = self.serialize_plan_for_ui()
+        agents = self._refresh_published_agents()
+        term_diag = (lp["best"].get("terminalDiag") if lp else None)
+        best_terms = (lp["best"].get("terms") if lp else None)
+        # Keep per-frame snapshot lean (cap candidate fan to 12 and stride brake cert trajectory)
+        snap_plan = None
+        if plan_ui:
+            snap_plan = {
+                "solveMs": plan_ui["solveMs"],
+                "sSight": plan_ui["sSight"],
+                "best": plan_ui["best"],
+                "candidates": plan_ui["candidates"][:12],
+            }
+        snap_term = term_diag
+        if term_diag and len(term_diag.get("brakeCertTraj") or []) > 28:
+            bct = term_diag["brakeCertTraj"]
+            stride = max(1, len(bct) // 24)
+            snap_term = {**term_diag, "brakeCertTraj": [bct[i] for i in range(0, len(bct), stride)] + [bct[-1]]}
+        snapshot = build_plan_snapshot(
+            frame_id=self._rec_seq,
+            sim_time=self.rt["t"],
+            ego_state=self.rt["s"],
+            obs_list=self.ad_obs_state["list"],
+            ext_force=self.ext_force,
+            serialized_plan=snap_plan,
+            interactive_agents=agents,
+            cost_terms=best_terms,
+            terminal_diag=snap_term,
+        )
         rec = {
             "seq": self._rec_seq,
             "t": self.rt["t"],
@@ -663,6 +725,7 @@ class WorkbenchEngine:
             "weave": snapshot_weave_stats(self.ad_planner["weaveStats"], ch.get("weaveFrame")) if is_igo else None,
             "route": snapshot_route_stats(self.ad_planner["routeStats"], ch.get("routeFrame")) if is_igo else None,
             "guidance": snapshot_guidance_stats(self.ad_planner["guidanceStats"], ch.get("guidanceFrame")) if is_igo else None,
+            "snapshot": snapshot,
             "pair": self._pair_sample(),
             "s": list(self.rt["s"]),
             "obs": list(self.rt["obs"]),
@@ -821,6 +884,12 @@ class WorkbenchEngine:
         self.rt["actState"] = [0.0, 0.0] if (act_d > 0 or tau_a > 1e-6) else list(self.rt["cmdVal"])
         self.sim_data = []
         self._rec_seq = 0
+        self._pub_plan_step = -999
+        self._published_agents = []
+        self._prev_published_agents = []
+        self._prev_published_t = 0.0
+        self._cached_plan_key = None
+        self._cached_plan_ui = None
         init_real = apply_act_err([0.0, 0.0] if act_d > 0 else self.rt["actState"], gain_sc, act_bias)
         self._push_sample(init_real)
 
@@ -885,16 +954,35 @@ class WorkbenchEngine:
         lp = self.ad_planner.get("lastPlan")
         if not lp:
             return None
+        cache_key = (id(lp), self.ad_planner.get("lastPlanStep"), self.current_ctrl)
+        if self._cached_plan_key == cache_key and self._cached_plan_ui is not None:
+            return self._cached_plan_ui
         best = lp["best"]
 
         def pack_cand(c: Dict[str, Any], is_best: bool = False) -> Dict[str, Any]:
             X = c.get("X") or []
+            tg = c.get("tGrid") or []
             stride = 1 if (is_best or len(X) <= 30) else max(1, len(X) // 26)
-            pts = [[round(pt[0], 3), round(pt[1], 3), round(pt[2], 2)] for i, pt in enumerate(X) if i % stride == 0 or i == len(X) - 1]
+            idxs = [i for i in range(len(X)) if i % stride == 0 or i == len(X) - 1]
+            if is_best:
+                pts = [
+                    [
+                        round(X[i][0], 3),
+                        round(X[i][1], 3),
+                        round(X[i][2], 2),
+                        round(X[i][3], 2) if len(X[i]) > 3 else 0.0,
+                        round(X[i][4], 4) if len(X[i]) > 4 else 0.0,
+                        round(X[i][5], 4) if len(X[i]) > 5 else 0.0,
+                    ]
+                    for i in idxs
+                ]
+            else:
+                pts = [[round(X[i][0], 3), round(X[i][1], 3), round(X[i][2], 2)] for i in idxs]
+            t_out = [round(tg[i], 3) for i in idxs if i < len(tg)] if (is_best and tg) else None
             c_env = c.get("env") or {}
             c_p = c_env.get("p") or {}
             turn_at = c_p.get("turnAt")
-            return {
+            out_c: Dict[str, Any] = {
                 "branchId": c.get("branchId", ""),
                 "valid": bool(c.get("valid")),
                 "rejectReason": c.get("rejectReason", ""),
@@ -910,6 +998,18 @@ class WorkbenchEngine:
                 },
                 "X": pts,
             }
+            if is_best:
+                if t_out is not None:
+                    out_c["tGrid"] = t_out
+                if c.get("terminalDiag") is not None:
+                    out_c["terminalDiag"] = c["terminalDiag"]
+                if isinstance(c.get("terms"), dict):
+                    out_c["terms"] = {
+                        k: round(float(v), 3)
+                        for k, v in c["terms"].items()
+                        if isinstance(v, (int, float)) and math.isfinite(float(v))
+                    }
+            return out_c
 
         ch = best.get("channels")
         ch_out = None
@@ -944,12 +1044,37 @@ class WorkbenchEngine:
             }
 
         cands = (lp.get("candidates") or [])[:28]
-        return {
+        packed = {
             "solveMs": round(lp.get("solveMs", 0.0), 2),
             "sSight": lp.get("sSight", self.params.get("sight_dist", 50.0)),
             "best": {**pack_cand(best, True), "channels": ch_out},
             "candidates": [pack_cand(c, i == 0) for i, c in enumerate(cands)],
         }
+        self._cached_plan_key = cache_key
+        self._cached_plan_ui = packed
+        return packed
+
+    def get_plan_packet(self) -> Dict[str, Any]:
+        """Structured joint planning output (Ego + Published Interactive Agents + Route-2 Terminal)."""
+        plan_ui = self.serialize_plan_for_ui()
+        agents = self._refresh_published_agents()
+        lp = self.ad_planner.get("lastPlan")
+        best = lp["best"] if lp else None
+        term_diag = best.get("terminalDiag") if best else None
+        packet = build_plan_snapshot(
+            frame_id=self._rec_seq,
+            sim_time=self.rt["t"],
+            ego_state=self.rt["s"],
+            obs_list=self.ad_obs_state["list"],
+            ext_force=self.ext_force,
+            serialized_plan=plan_ui,
+            interactive_agents=agents,
+            cost_terms=(best.get("terms") if best else None),
+            terminal_diag=term_diag,
+        )
+        packet["ctrl"] = self.current_ctrl
+        packet["presetIdx"] = self.current_preset_idx
+        return self._sanitize_json(packet)
 
     @staticmethod
     def _sanitize_json(obj: Any) -> Any:

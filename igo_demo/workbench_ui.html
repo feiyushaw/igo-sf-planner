@@ -1238,6 +1238,28 @@
           <div id="igoGuidanceDiag" class="mod-diag" title="展示触发依据、五维证据 C/D/A、前后通道、虚线区占用与退出余量、试算数量与真实执行分支">等待 Ego 道路引导分解诊断</div>
           <div class="mod-note">仅用于离线仿真。切档或改权限会重开场景并清除手动障碍，请先选权限。重置保留设置。预设 0–31 默认禁用临时占用，预设 32 默认有条件允许。</div>
         </div>
+        <div id="igoTermBox" class="mod-box" hidden>
+          <div class="mod-hdr">
+            <span data-term>终端前推与交互发布（路线1+2）</span>
+            <span class="mod-hdr-tags">
+              <span class="mod-scope">仅 Ego · IGO-SF</span>
+              <span id="igoTermViewTag" class="mod-view-tag">实时</span>
+            </span>
+          </div>
+          <div class="mod-seg" id="igoTermGroup" role="group" aria-label="终端前推与代价模式">
+            <button type="button" class="mod-btn active" data-term-mode="0" title="原版终端项 0.58·l²，零额外开销">0 原版</button>
+            <button type="button" class="mod-btn" data-term-mode="1" title="手工二次型终端代价 Qf（消融对照）">1 二次型Qf</button>
+            <button type="button" class="mod-btn" data-term-mode="2" title="Layer 2 冻结标称前推 + Layer 3 前推坐标残余 Lyapunov">2 前推+Lyap</button>
+            <button type="button" class="mod-btn" data-term-mode="3" title="完整三层：Layer 1 刹车不变性门控 + Layer 2 标称前推 + Layer 3 残余 Lyapunov">3 完整三层</button>
+          </div>
+          <div class="mod-stats">
+            <div class="mod-stat">终端代价 / 尾段<b id="igoTermCost">--</b></div>
+            <div class="mod-stat">残余 Lyap V_res<b id="igoTermLyap">--</b></div>
+            <div class="mod-stat">刹车不变性认证<b id="igoTermBrake">--</b></div>
+          </div>
+          <div id="igoTermDiag" class="mod-diag" title="展示路线2终端前推/Lyapunov分项与路线1交互他车发布状态（角色、让行概率、最小OBB间隙、冲突时间窗、预测残差）">等待 IGO-SF 终端与交互轨迹发布诊断</div>
+          <div class="mod-note">紫虚线=标称前推尾段(Layer 2)，红点线=刹车不变性认证(Layer 1)，青实线/琥珀高亮=发布他车轨迹与冲突窗(路线1)。拖动右侧 τ 滑块可逐帧前瞻推演。</div>
+        </div>
         <details id="evalBox" hidden style="margin:6px 0 9px;font-size:11px;color:var(--ink-2)">
           <summary data-term style="cursor:pointer;font-weight:600;color:var(--c-method)">逐项评价 · 最近 6 秒</summary>
           <select id="evalSelect" aria-label="评价项" style="width:100%;margin:6px 0;font-size:12px"></select>
@@ -1323,8 +1345,14 @@
           <div class="telemetry-box">
             <div class="scrubber-row">
               <span id="liveBadge" style="background:#dcfce7;color:#15803d;border:1px solid #86efac;padding:0 5px;border-radius:2px;font-weight:700;">LIVE</span>
-              <input type="range" id="timeScrubber" min="0" max="1" value="0" title="拖动可暂停回看最近25秒历史" />
+              <input type="range" id="timeScrubber" min="0" max="1" value="0" title="外层时间轴 t：拖动可暂停并冻结回看任意历史帧的障碍、候选云与交互轨迹" />
               <span id="timeReadout" style="min-width:105px; text-align:right;">t = 0.00 s</span>
+            </div>
+            <div class="scrubber-row" style="margin-top:3px; padding-top:3px; border-top:1px dashed #e2e8f0;">
+              <span id="horizonBadge" style="background:#f3e8ff;color:#6d28d9;border:1px solid #d8b4fe;padding:0 5px;border-radius:2px;font-weight:700;">τ=0.00s</span>
+              <input type="range" id="horizonScrubber" min="0" max="100" value="0" title="内层前瞻轴 τ：在当前冻结帧内拖动，同步推演自车与交互他车规划/终端尾段 OBB 虚影" />
+              <button type="button" class="cam-btn" id="btnHorizonZero" title="将内层前瞻时间 τ 归零" style="padding:1px 5px;font-size:10px;">τ归零</button>
+              <span id="horizonReadout" style="min-width:118px; text-align:right; color:#6d28d9; font-size:10px;">主规划前瞻</span>
             </div>
             <div class="metrics-grid" id="metricsGrid"></div>
           </div>

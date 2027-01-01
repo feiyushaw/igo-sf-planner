@@ -48,10 +48,13 @@ def run_headless(
     duration: float,
     csv_out: str,
     json_out: str,
+    terminal_mode: int = 0,
 ) -> Dict[str, Any]:
     eng = WorkbenchEngine(preset_index=preset_idx)
     if ctrl:
         eng.select_controller(ctrl)
+    if terminal_mode > 0:
+        eng.set_param("igo_terminal_mode", terminal_mode)
     n_steps = max(1, int(round(duration / 0.005)))
     t0 = time.perf_counter()
     eng.step_many(n_steps)
@@ -123,6 +126,7 @@ def main() -> None:
     parser.add_argument("--list", action="store_true", help="List all 33 presets and 4 controllers")
     parser.add_argument("--preset", default="0", help="Preset index (0..32) or obsMode name (default: 0)")
     parser.add_argument("--ctrl", default="", help="Override controller id (multi_sat_fwd|ilqr_satfwd|ilqr_hardclip|satfwd_cbf)")
+    parser.add_argument("--terminal-mode", type=int, default=0, choices=[0, 1, 2, 3], help="Route-2 terminal mode: 0=baseline, 1=manual_qf, 2=rollout_lyap, 3=full_3layer")
     parser.add_argument("--duration", type=float, default=3.0, help="Headless simulation duration in seconds (default: 3.0)")
     parser.add_argument("--csv-out", default="", help="Export headless trajectory to CSV")
     parser.add_argument("--json-out", default="", help="Export headless summary & state to JSON")
@@ -142,7 +146,7 @@ def main() -> None:
         serve_workbench(host=args.host, port=args.port, preset_index=preset_idx)
         return
 
-    summary = run_headless(preset_idx, args.ctrl, args.duration, args.csv_out, args.json_out)
+    summary = run_headless(preset_idx, args.ctrl, args.duration, args.csv_out, args.json_out, terminal_mode=args.terminal_mode)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 
