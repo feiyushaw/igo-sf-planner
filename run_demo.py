@@ -143,7 +143,7 @@ def main() -> None:
 
     preset_idx = resolve_preset_index(args.preset)
     if args.serve:
-        serve_workbench(host=args.host, port=args.port, preset_index=preset_idx)
+        serve_workbench(host=args.host, port=args.port, preset_index=preset_idx, terminal_mode=args.terminal_mode)
         return
 
     summary = run_headless(preset_idx, args.ctrl, args.duration, args.csv_out, args.json_out, terminal_mode=args.terminal_mode)

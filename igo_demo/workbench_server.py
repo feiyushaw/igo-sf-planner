@@ -1,5 +1,6 @@
 """Zero-dependency Python HTTP server serving the 1:1 Autonomous Driving Workbench UI."""
 
+import errno
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -13,6 +14,11 @@ from .workbench import WorkbenchEngine
 
 UI_HTML_PATH = Path(__file__).resolve().parent / "workbench_ui.html"
 UI_JS_PATH = Path(__file__).resolve().parent / "workbench_client.js"
+
+
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
 
 
 class WorkbenchServerState:
@@ -187,8 +193,11 @@ def create_server(
     host: str = "127.0.0.1",
     port: int = 8765,
     preset_index: int = 0,
+    terminal_mode: int = 0,
 ) -> Tuple[ThreadingHTTPServer, WorkbenchServerState]:
     state = WorkbenchServerState(preset_index=preset_index)
+    if terminal_mode > 0:
+        state.engine.set_param("igo_terminal_mode", terminal_mode)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -225,14 +234,36 @@ def create_server(
             status, ctype, data = dispatch_request(state, "POST", self.path, body)
             self._write_reply(status, ctype, data)
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = ReusableThreadingHTTPServer((host, port), Handler)
     return server, state
 
 
-def serve_workbench(host: str = "127.0.0.1", port: int = 8765, preset_index: int = 0) -> None:
-    server, _ = create_server(host=host, port=port, preset_index=preset_index)
-    url = f"http://{host}:{port}/"
-    print(f"[IGO Workbench Python Server] Listening on {url} (preset #{preset_index})")
+def serve_workbench(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    preset_index: int = 0,
+    terminal_mode: int = 0,
+) -> None:
+    server = None
+    bound_port = port
+    last_err = None
+    candidates = [port] if port == 0 else list(range(port, port + 20))
+    for p in candidates:
+        try:
+            server, _ = create_server(host=host, port=p, preset_index=preset_index, terminal_mode=terminal_mode)
+            bound_port = server.server_address[1]
+            break
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                last_err = exc
+                continue
+            raise
+    if server is None:
+        raise OSError(f"Ports {port}..{port + 19} are all in use") from last_err
+    if port != 0 and bound_port != port:
+        print(f"[IGO Workbench Python Server] Port {port} is already in use; automatically switched to {bound_port}.")
+    url = f"http://{host}:{bound_port}/"
+    print(f"[IGO Workbench Python Server] Listening on {url} (preset #{preset_index}, terminal_mode={terminal_mode})")
     print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()
