@@ -34,17 +34,16 @@ TERMINAL_MODES: List[Tuple[int, str, str]] = [
 # Frozen nominal saturation-forwarding parameters (NEVER drifts with IGO mu_c).
 NOMINAL_C: Tuple[float, ...] = (0.45, 0.65, 0.76, 1.05, 1.15, 1.15, 1.85, 0.0, 0.25)
 
-# Layer 3 Forwarding-Coordinate Residual Lyapunov defaults (design doc §3.2 & §3.4).
-LYAP_R_NOM: float = 0.85
-LYAP_GAMMA1: float = 200.0
-LYAP_W1: float = 0.60
-LYAP_GAMMA2: float = 120.0
-LYAP_W2: float = 0.45
-LYAP_W3: float = 45.0
-LYAP_WV: float = 1.20
-LYAP_WA: float = 0.08
+# Layer 3: Single-parameter energy saturation scale for the exact closed-loop Lyapunov solution
+#   A_cl(v)^T P(v) + P(v) A_cl(v) = -Q_stage(v),   V_res(x_tilde) = c_sat * ln(1 + x_tilde^T P x_tilde / c_sat)
+# Zero hand-picked coordinate weights: P(v) is solved analytically from NOMINAL_C + main rollout stage cost.
+LYAP_C_SAT: float = 1.0
+_STAGE_Q_L: float = 0.24   # exact centering weight from multi_sat.py rollout()
+_STAGE_Q_AY: float = 0.35  # exact ay weight from multi_sat.py rollout()
+_STAGE_Q_V: float = 2.4    # exact speed-deficit weight from multi_sat.py rollout()
+_STAGE_Q_A: float = 0.08   # exact acceleration weight from multi_sat.py rollout()
 
-_KNOT_DS: float = 10.0
+_KNOT_DS: float = 10.5
 _P_FRONT: float = SAMPLE_SPEC.front_reach
 _R_REAR: float = SAMPLE_SPEC.rear_overhang
 _H_WID: float = SAMPLE_SPEC.half_wid
@@ -67,13 +66,12 @@ def get_terminal_mode(p: Optional[Dict[str, Any]]) -> int:
 
 
 def _nominal_l_target(env: Dict[str, Any], x_n: Optional[Sequence[float]] = None) -> float:
-    """Adaptive nominal lateral target for terminal evaluation.
+    """Geometry-derived nominal lane center for terminal evaluation (zero heuristic lookahead magic numbers).
 
-    - Respects explicit navigation pass overrides (`right` -> -2.45, `left` -> +2.45).
-    - When `x_n` is provided on an unconstrained multi-lane road (not straight-locked
-      peer following), snaps to the left straight lane (+2.45) if the vehicle is already
-      well into the left lane and the left lane ahead is clear while either the center
-      lane is obstructed ahead or `l_n > 1.85` (avoiding premature forced return).
+    - Explicit navigation pass overrides: `right` -> -2.45, `left` -> +2.45.
+    - Unconstrained straight road: snap to the nearest legal straight lane center
+      among {0.0, +2.5} split strictly by the physical lane divider `AD_LANE_DIV_L = 1.25`.
+      Whether that lane is obstructed is evaluated naturally by Layer-2 OBB clearance.
     """
     pass_mode = env.get("pass")
     p = env.get("p") or {}
@@ -84,21 +82,8 @@ def _nominal_l_target(env: Dict[str, Any], x_n: Optional[Sequence[float]] = None
     if x_n is not None:
         peer = env.get("peer")
         if not (peer and peer.get("straight")):
-            s_n = float(x_n[0])
-            l_n = float(x_n[1])
-            if l_n > 1.25:
-                obs_list = env.get("obs") or []
-                left_blocked = False
-                center_blocked = False
-                for o in obs_list:
-                    os_ = float(o["s"])
-                    ol_ = float(o["l"])
-                    if s_n - 2.0 <= os_ <= s_n + 22.0 and ol_ > 1.15:
-                        left_blocked = True
-                    if s_n - 2.0 <= os_ <= s_n + 26.0 and abs(ol_) < 1.35:
-                        center_blocked = True
-                if not left_blocked and (center_blocked or l_n > 1.85):
-                    return 2.45
+            if float(x_n[1]) >= 1.25:
+                return 2.5
     return 0.0
 
 
@@ -163,32 +148,89 @@ def compute_manual_quadratic_terminal(
     )
 
 
+def solve_closed_loop_lyapunov_lat(
+    v: float,
+    v_cruise: float = 10.0,
+    lam0: float = 1.65,
+    ay_max: float = 4.5,
+) -> Tuple[Tuple[float, float, float], Tuple[float, float, float], Tuple[float, float, float]]:
+    """Exact closed-form solution P_lat > 0 of A_lat(v)^T P_lat + P_lat A_lat(v) = -Q_lat(v).
+
+    A_lat(v) is the exact linearization of the 3D lateral plant + frozen NOMINAL_C
+    saturation-forwarding feedback law around equilibrium (l = l_nom, e_psi = 0, k = k_eq):
+      A_lat = [[0, v, 0], [0, 0, v], [-a0, -a1, -a2]],
+      a0 = lam * r^2,  a1 = 1.73 * lam * r,  a2 = lam.
+    Q_lat = diag(0.24, 0, 0.35 * v^4 / ay_max^2) is the exact local Hessian of the main
+    rollout stage cost (`centering` + `ay`).
+    """
+    v_eff = max(1.5, float(v))
+    v_ratio = clamp(v_eff / max(2.0, float(v_cruise)), 0.15, 1.0)
+    alpha_lam = NOMINAL_C[3]
+    r = (0.20 + 0.08 * (1.0 - v_ratio)) * (float(lam0) / 1.65) * alpha_lam
+    lam = (4.2 + 0.8 * (1.0 - v_ratio)) * (0.85 + 0.15 * alpha_lam)
+    a0 = lam * r * r
+    a1 = 1.73 * lam * r
+    a2 = lam
+
+    q0 = _STAGE_Q_L
+    q2 = _STAGE_Q_AY * (v_eff ** 4) / max(1.0, float(ay_max) * float(ay_max))
+
+    p02 = q0 / (2.0 * a0)
+    delta = max(1e-6, a1 * a2 - a0 * v_eff)  # Routh-Hurwitz determinant (> 0 for all v)
+    rhs1 = a2 * p02
+    rhs2 = 0.5 * q2
+    p12 = (a2 * rhs1 + a0 * rhs2) / delta
+    p22 = (v_eff * rhs1 + a1 * rhs2) / delta
+    p01 = (a0 * p22 + a2 * p02) / v_eff
+    p00 = (a0 * p12 + a1 * p02) / v_eff
+    p11 = (a1 * p22 + a2 * p12 - v_eff * p02) / v_eff
+    return (p00, p01, p02), (p01, p11, p12), (p02, p12, p22)
+
+
+def solve_closed_loop_lyapunov_lon(
+    v: float,
+    v_road: float = 10.0,
+    v_cruise: float = 10.0,
+) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+    """Exact closed-form solution P_lon > 0 of A_lon(v)^T P_lon + P_lon A_lon(v) = -Q_lon.
+
+    A_lon = [[0, 1], [-4.6 * g_v, -4.6]] is the exact linearization of the longitudinal
+    jerk servo around (v = v_road, a = 0), and Q_lon = diag(2.4 / max(9, v_road^2), 0.08)
+    is the exact local Hessian of the main rollout stage cost (`speed` + `acceleration`).
+    """
+    v_ratio = clamp(max(0.0, float(v)) / max(2.0, float(v_cruise)), 0.15, 1.0)
+    g_v = 2.1 + 1.6 * (1.0 - v_ratio)
+    b0 = 4.6 * g_v
+    b1 = 4.6
+    qv = _STAGE_Q_V / max(9.0, float(v_road) * float(v_road))
+    qa = _STAGE_Q_A
+    p01 = qv / (2.0 * b0)
+    p11 = (qa + 2.0 * p01) / (2.0 * b1)
+    p00 = b0 * p11 + b1 * p01
+    return (p00, p01), (p01, p11)
+
+
 def compute_forwarding_residual_lyapunov(
     x_end: Sequence[float],
     l_nom: float,
     v_road: float,
     k_road: float,
     *,
-    r_nom: float = LYAP_R_NOM,
-    gamma1: float = LYAP_GAMMA1,
-    w1: float = LYAP_W1,
-    gamma2: float = LYAP_GAMMA2,
-    w2: float = LYAP_W2,
-    w3: float = LYAP_W3,
-    w_v: float = LYAP_WV,
-    w_a: float = LYAP_WA,
-) -> Dict[str, float]:
-    """Layer 3: Forwarding-coordinate log-quadratic residual Lyapunov function.
+    v_cruise: float = 10.0,
+    lam0: float = 1.65,
+    ay_max: float = 4.5,
+    c_sat: float = LYAP_C_SAT,
+) -> Dict[str, Any]:
+    """Layer 3: Exact Continuous-Lyapunov Residual Cost with Single-Parameter Log Envelope.
 
-    Follows `docs/optimization_design.md` §3.2 & §3.4 (Sepulchre, Jankovic & Kokotovic,
-    Ch. 6 Prop. 6.13 & Prop. 6.16):
-      dl = l - l_nom, de = e_psi, dk = kap - k_r / (1 - k_r * l)
-      x1 = r_nom^2 * dl,  x2 = (1.73 / 3) * r_nom * de,  x3 = (1 / 3) * dk
-      y1 = x1 + 2*x2 + x3,  y2 = x2 + x3,  y3 = x3
-      V_res = w1 * ln(1 + gamma1 * y1^2) + w2 * ln(1 + gamma2 * y2^2)
-              + 0.5 * w3 * y3^2
-              + 0.5 * w_v * ((v_road - v)_+ / max(3.0, v_road))^2
-              + 0.5 * w_a * a^2
+    Solves A_cl(v)^T P(v) + P(v) A_cl(v) = -Q_stage(v) in closed form for both the 3D
+    lateral and 2D longitudinal closed-loop nominal dynamics, then applies the bounded
+    gradient envelope:
+      Q_quad = x_lat^T P_lat x_lat + x_lon^T P_lon x_lon
+      V_res  = c_sat * ln(1 + Q_quad / c_sat)
+
+    Near equilibrium: V_res = Q_quad + O(||x||^4) => d/dt V_res = -l_quad(x) (exact
+    infinite-horizon LQR residual). At large errors: ||grad V_res|| is strictly bounded.
     """
     l = float(x_end[1])
     v = float(x_end[2])
@@ -202,31 +244,47 @@ def compute_forwarding_residual_lyapunov(
     k_ref = float(k_road) / denom
     dk = kap - k_ref
 
-    x1 = (r_nom * r_nom) * dl
-    x2 = (1.73 / 3.0) * r_nom * de
-    x3 = dk / 3.0
+    # Solve exact analytical Lyapunov matrices P_lat (3x3) and P_lon (2x2)
+    (p00, p01, p02), (_, p11, p12), (_, _, p22) = solve_closed_loop_lyapunov_lat(
+        v, v_cruise=v_cruise, lam0=lam0, ay_max=ay_max
+    )
+    (pvv, pva), (_, paa) = solve_closed_loop_lyapunov_lon(v, v_road=v_road, v_cruise=v_cruise)
 
+    q_lat = (
+        p00 * dl * dl + p11 * de * de + p22 * dk * dk
+        + 2.0 * (p01 * dl * de + p02 * dl * dk + p12 * de * dk)
+    )
+    q_lat = max(0.0, q_lat)
+
+    # Penalize speed deficit (v < v_road) & residual acceleration via exact P_lon
+    dv = min(0.0, v - float(v_road))
+    q_lon = max(0.0, pvv * dv * dv + 2.0 * pva * dv * a + paa * a * a)
+
+    q_quad = q_lat + q_lon
+    c_use = max(0.1, float(c_sat))
+    v_res = c_use * math.log1p(q_quad / c_use)
+
+    # Also expose Ch. 6 forwarding coordinates (y1, y2, y3) for telemetry
+    v_ratio = clamp(max(1.5, v) / max(2.0, float(v_cruise)), 0.15, 1.0)
+    r_eff = (0.20 + 0.08 * (1.0 - v_ratio)) * (float(lam0) / 1.65) * NOMINAL_C[3]
+    x1 = (r_eff * r_eff) * dl
+    x2 = (1.73 / 3.0) * r_eff * de
+    x3 = dk / 3.0
     y1 = x1 + 2.0 * x2 + x3
     y2 = x2 + x3
     y3 = x3
-
-    v_lat = (
-        w1 * math.log1p(gamma1 * y1 * y1)
-        + w2 * math.log1p(gamma2 * y2 * y2)
-        + 0.5 * w3 * y3 * y3
-    )
-
-    v_def = max(0.0, float(v_road) - v) / max(3.0, float(v_road))
-    v_lon = 0.5 * w_v * (v_def * v_def) + 0.5 * w_a * (a * a)
-    v_res = v_lat + v_lon
 
     return {
         "v_res": v_res,
         "y1": y1,
         "y2": y2,
         "y3": y3,
-        "v_lat": v_lat,
-        "v_lon": v_lon,
+        "v_lat": c_use * math.log1p(q_lat / c_use),
+        "v_lon": c_use * math.log1p(q_lon / c_use),
+        "q_quad": q_quad,
+        "c_sat": c_use,
+        "p_lat_diag": [round(p00, 4), round(p11, 4), round(p22, 4)],
+        "p_lon_diag": [round(pvv, 4), round(paa, 4)],
     }
 
 
@@ -308,6 +366,7 @@ def run_braking_invariant_gate(
                 if geo0["mg"] > (hard + 0.45) and geo0["mc"] > (hard + 0.40):
                     return {
                         "brake_safe": True,
+                        "brake_violation": 0.0,
                         "b_brake": 0.0,
                         "brake_min_gap": float(geo0["mg"]),
                         "brake_min_curb": float(geo0["mc"]),
@@ -378,49 +437,37 @@ def run_braking_invariant_gate(
 
     stopped_ok = finite_ok and (x[2] <= 0.10)
     hard_chk = (hard + 0.015) if fast_mode else hard
-    ay_soft_lim = ay_max * (1.02 if fast_mode else 1.005)
-    ay_hard_lim = ay_max * 1.08
+    ay_lim = ay_max * (1.05 if fast_mode else 1.03)
     kappa_ok = finite_ok and (abs(x[5]) <= k_lim + 1e-5)
 
-    # Tier A (Hard safety violation): collision, curb breach, severe lateral overload,
-    # curvature limit breach, or failed stop -> brake_safe = False + strong barrier.
-    # Tier B (Soft comfort/margin shaping): collision-free & stopped safely, so
-    # brake_safe = True, with mild smooth quadratic shaping on marginal clearance or
-    # slight emergency-braking a_y excursion (recovers S-curve speed without losing safety).
+    # Pure lexicographic hard feasibility constraint (zero additive magic penalty constants!).
+    # brake_safe == True strictly outranks brake_safe == False during candidate sorting;
+    # brake_violation measures physical constraint violation (meters / normalized excess) for fallback only.
     brake_safe = bool(
         finite_ok
         and stopped_ok
         and kappa_ok
         and (min_gap > hard_chk)
         and (min_curb > hard_chk)
-        and (peak_ay <= ay_hard_lim)
+        and (peak_ay <= ay_lim)
     )
 
     if not finite_ok:
-        b_brake = 5000.0
+        brake_violation = 100.0
     elif brake_safe:
-        gap_soft = max(0.0, (hard_chk + 0.20) - min_gap)
-        curb_soft = max(0.0, (hard_chk + 0.16) - min_curb)
-        ay_soft = max(0.0, peak_ay - ay_soft_lim)
-        b_brake = 18.0 * (gap_soft * gap_soft) + 20.0 * (curb_soft * curb_soft) + 6.0 * (ay_soft * ay_soft)
+        brake_violation = 0.0
     else:
         gap_viol = max(0.0, hard_chk - min_gap)
         curb_viol = max(0.0, hard_chk - min_curb)
-        ay_viol = max(0.0, peak_ay - ay_hard_lim)
-        vel_viol = max(0.0, x[2] - 0.10) if not stopped_ok else 0.0
-        b_brake = 450.0
-        if gap_viol > 0.0:
-            b_brake += 1800.0 * ((gap_viol + 0.08) ** 2)
-        if curb_viol > 0.0:
-            b_brake += 1800.0 * ((curb_viol + 0.08) ** 2)
-        if ay_viol > 0.0:
-            b_brake += 120.0 * (ay_viol * ay_viol)
-        if vel_viol > 0.0:
-            b_brake += 80.0 * (vel_viol * vel_viol)
+        ay_viol = max(0.0, peak_ay - ay_lim) / max(1.0, ay_max)
+        vel_viol = max(0.0, x[2] - 0.10) / max(1.0, float(p.get("v_cruise", 10.0))) if not stopped_ok else 0.0
+        kap_viol = max(0.0, abs(x[5]) - k_lim) / max(0.05, k_lim) if not kappa_ok else 0.0
+        brake_violation = gap_viol + curb_viol + ay_viol + vel_viol + kap_viol
 
     return {
         "brake_safe": brake_safe,
-        "b_brake": float(b_brake),
+        "brake_violation": float(brake_violation),
+        "b_brake": 0.0,
         "brake_min_gap": float(min_gap),
         "brake_min_curb": float(min_curb),
         "brake_peak_ay": float(peak_ay),
@@ -653,6 +700,7 @@ def evaluate_terminal(
             "v_res": 0.0,
             "b_brake": 0.0,
             "brake_safe": True,
+            "brake_violation": 0.0,
             "brake_min_gap": None,
             "tail_min_gap": None,
             "terminal_tail": [],
@@ -676,6 +724,7 @@ def evaluate_terminal(
             "v_res": 0.0,
             "b_brake": 0.0,
             "brake_safe": True,
+            "brake_violation": 0.0,
             "brake_min_gap": None,
             "tail_min_gap": None,
             "terminal_tail": [],
@@ -684,7 +733,7 @@ def evaluate_terminal(
             "lyap": None,
         }
 
-    # Mode 2 (Layer 2 + Layer 3) and Mode 3 (Layer 1 + Layer 2 + Layer 3)
+    # Mode 2 (Layer 2 + Layer 3) and Mode 3 (Lexicographic Layer 1 + Layer 2 + Layer 3)
     gate: Optional[Dict[str, Any]] = None
     if mode_i == 3:
         gate = run_braking_invariant_gate(
@@ -696,22 +745,32 @@ def evaluate_terminal(
     )
     x_end = tail["x_end"]
     k_road_end = float(solver._road_k(float(x_end[0]), p))
-    lyap = compute_forwarding_residual_lyapunov(x_end, l_nom, tail["v_road_end"], k_road_end)
+    lyap = compute_forwarding_residual_lyapunov(
+        x_end,
+        l_nom,
+        tail["v_road_end"],
+        k_road_end,
+        v_cruise=float(p.get("v_cruise", 10.0)),
+        lam0=float(p.get("lam", 1.65)),
+        ay_max=float(p.get("ay_max", 4.5)),
+    )
 
-    b_brake = float(gate["b_brake"]) if gate is not None else 0.0
     brake_safe = bool(gate["brake_safe"]) if gate is not None else True
+    brake_violation = float(gate["brake_violation"]) if gate is not None else 0.0
     brake_min_gap = float(gate["brake_min_gap"]) if gate is not None else None
     brake_cert_traj = gate["brake_cert_traj"] if gate is not None else []
 
-    terminal_cost = float(tail["j_tail"]) + float(lyap["v_res"]) + b_brake
+    # Pure homologous physical cost: J_tail + exact closed-loop Lyapunov V_res (zero magic penalty!)
+    terminal_cost = float(tail["j_tail"]) + float(lyap["v_res"])
 
     return {
         "mode": mode_i,
         "terminal_cost": terminal_cost,
         "j_tail": float(tail["j_tail"]),
         "v_res": float(lyap["v_res"]),
-        "b_brake": b_brake,
+        "b_brake": 0.0,
         "brake_safe": brake_safe,
+        "brake_violation": brake_violation,
         "brake_min_gap": brake_min_gap,
         "tail_min_gap": float(tail["tail_min_gap"]),
         "terminal_tail": tail["terminal_tail"],

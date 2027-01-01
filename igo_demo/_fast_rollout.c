@@ -992,42 +992,63 @@ typedef struct {
     int n_tail, n_brake;
 } RolloutOutC;
 
-static void eval_lyap_c(const double xe[6], double l_nom, double v_road, double k_road, RolloutOutC *out) {
+static void eval_lyap_c(const double xe[6], double l_nom, double v_road, double k_road, const RolloutParamsC *rp, RolloutOutC *out) {
     double l = xe[1], v = xe[2], a = xe[3], epsi = xe[4], kap = xe[5];
     double denom = 1.0 - k_road * l; if (denom < 0.35) denom = 0.35;
-    double k_eq = k_road / denom;
     double dl = l - l_nom;
     double de = epsi;
-    double dk = kap - k_eq;
-    double rn = 0.85;
-    double x1 = rn * rn * dl;
-    double x2 = (1.73 / 3.0) * rn * de;
-    double x3 = dk / 3.0;
-    double y1 = x1 + 2.0 * x2 + x3;
-    double y2 = x2 + x3;
-    double y3 = x3;
-    double v_lat = 0.60 * log1p(200.0 * y1 * y1) + 0.45 * log1p(120.0 * y2 * y2) + 0.5 * 45.0 * y3 * y3;
-    double v_def = v_road - v; if (v_def < 0.0) v_def = 0.0;
-    double vr_d = v_road > 3.0 ? v_road : 3.0;
-    double v_lon = 0.5 * 1.20 * (v_def / vr_d) * (v_def / vr_d) + 0.5 * 0.08 * a * a;
-    out->term_v_res = v_lat + v_lon;
-    out->lyap_y1 = y1; out->lyap_y2 = y2; out->lyap_y3 = y3;
-    out->lyap_vlat = v_lat; out->lyap_vlon = v_lon;
+    double dk = kap - k_road / denom;
+
+    /* Exact closed-form solution of A_lat(v)^T P_lat + P_lat A_lat(v) = -Q_lat(v) */
+    double v_eff = v > 1.5 ? v : 1.5;
+    double vc2 = rp->v_cruise > 2.0 ? rp->v_cruise : 2.0;
+    double v_ratio = clamp_d(v_eff / vc2, 0.15, 1.0);
+    double alpha_lam = NOMINAL_C[3];
+    double r = (0.20 + 0.08 * (1.0 - v_ratio)) * (rp->lam / 1.65) * alpha_lam;
+    double lam = (4.2 + 0.8 * (1.0 - v_ratio)) * (0.85 + 0.15 * alpha_lam);
+    double a0 = lam * r * r, a1 = 1.73 * lam * r, a2 = lam;
+    double ay2 = rp->ay_max * rp->ay_max; if (ay2 < 1.0) ay2 = 1.0;
+    double q0 = 0.24;
+    double q2 = 0.35 * (v_eff * v_eff * v_eff * v_eff) / ay2;
+    double p02 = q0 / (2.0 * a0);
+    double delta = a1 * a2 - a0 * v_eff; if (delta < 1e-6) delta = 1e-6;
+    double rhs1 = a2 * p02, rhs2 = 0.5 * q2;
+    double p12 = (a2 * rhs1 + a0 * rhs2) / delta;
+    double p22 = (v_eff * rhs1 + a1 * rhs2) / delta;
+    double p01 = (a0 * p22 + a2 * p02) / v_eff;
+    double p00 = (a0 * p12 + a1 * p02) / v_eff;
+    double p11 = (a1 * p22 + a2 * p12 - v_eff * p02) / v_eff;
+    double q_lat = p00 * dl * dl + p11 * de * de + p22 * dk * dk + 2.0 * (p01 * dl * de + p02 * dl * dk + p12 * de * dk);
+    if (q_lat < 0.0) q_lat = 0.0;
+
+    /* Exact closed-form solution of A_lon(v)^T P_lon + P_lon A_lon(v) = -Q_lon */
+    double v_pos = v > 0.0 ? v : 0.0;
+    double vr_lon = clamp_d(v_pos / vc2, 0.15, 1.0);
+    double g_v = 2.1 + 1.6 * (1.0 - vr_lon);
+    double b0 = 4.6 * g_v, b1 = 4.6;
+    double vr2 = v_road * v_road; if (vr2 < 9.0) vr2 = 9.0;
+    double qv = 2.4 / vr2, qa = 0.08;
+    double pva = qv / (2.0 * b0);
+    double paa = (qa + 2.0 * pva) / (2.0 * b1);
+    double pvv = b0 * paa + b1 * pva;
+    double dv = v < v_road ? (v - v_road) : 0.0;
+    double q_lon = pvv * dv * dv + 2.0 * pva * dv * a + paa * a * a;
+    if (q_lon < 0.0) q_lon = 0.0;
+
+    /* Single-parameter bounded log-quadratic envelope (c_sat = 1.0) */
+    double c_sat = 1.0;
+    out->term_v_res = c_sat * log1p((q_lat + q_lon) / c_sat);
+    out->lyap_vlat = c_sat * log1p(q_lat / c_sat);
+    out->lyap_vlon = c_sat * log1p(q_lon / c_sat);
+    double x1 = r * r * dl, x2 = (1.73 / 3.0) * r * de, x3 = dk / 3.0;
+    out->lyap_y1 = x1 + 2.0 * x2 + x3;
+    out->lyap_y2 = x2 + x3;
+    out->lyap_y3 = x3;
 }
 
-static double nominal_l_target_c(const double x_n[6], const ObsC *obs, int n_obs, const PeerC *peer) {
+static double nominal_l_target_c(const double x_n[6], const PeerC *peer) {
     if (peer->peer_mode != 0 && peer->straight) return 0.0;
-    double s_n = x_n[0], l_n = x_n[1];
-    if (l_n > 1.25) {
-        int left_blocked = 0, center_blocked = 0;
-        for (int i = 0; i < n_obs; i++) {
-            double os = obs[i].s, ol = obs[i].l;
-            if (os >= s_n - 2.0 && os <= s_n + 22.0 && ol > 1.15) left_blocked = 1;
-            if (os >= s_n - 2.0 && os <= s_n + 26.0 && fabs(ol) < 1.35) center_blocked = 1;
-        }
-        if (!left_blocked && (center_blocked || l_n > 1.85)) return 2.45;
-    }
-    return 0.0;
+    return (x_n[1] >= 1.25) ? 2.5 : 0.0;
 }
 
 static void eval_terminal_c(
@@ -1040,7 +1061,7 @@ static void eval_terminal_c(
 ) {
     int mode = rp->term_mode;
     int fast_m = rp->fast_mode;
-    double l_nom = nominal_l_target_c(x_n, obs, n_obs, peer);
+    double l_nom = nominal_l_target_c(x_n, peer);
     out->n_tail = 0;
     out->n_brake = 0;
     if (mode == 0) {
@@ -1111,8 +1132,7 @@ static void eval_terminal_c(
             }
             double b_mc = 99.0, b_ay = 0.0;
             double hard_chk = rp->hard + (fast_m ? 0.015 : 0.0);
-            double ay_soft_lim = rp->ay_max * (fast_m ? 1.02 : 1.005);
-            double ay_hard_lim = rp->ay_max * 1.08;
+            double ay_lim = rp->ay_max * (fast_m ? 1.05 : 1.03);
             int finite_ok = 1;
             for (int it = 0; it < max_b_it; it++) {
                 if (!isfinite(xb[0] + xb[1] + xb[2] + xb[3] + xb[4] + xb[5])) { finite_ok = 0; break; }
@@ -1147,24 +1167,19 @@ static void eval_terminal_c(
             }
             int stopped_ok = finite_ok && (xb[2] <= 0.10);
             int kappa_ok = finite_ok && (fabs(xb[5]) <= rp->k_lim + 1e-5);
-            brake_safe = (finite_ok && stopped_ok && kappa_ok && brake_mg > hard_chk && b_mc > hard_chk && b_ay <= ay_hard_lim) ? 1 : 0;
+            brake_safe = (finite_ok && stopped_ok && kappa_ok && brake_mg > hard_chk && b_mc > hard_chk && b_ay <= ay_lim) ? 1 : 0;
+            /* Pure lexicographic violation stored in term_b_brake (NEVER added to term_cost!) */
             if (!finite_ok) {
-                b_brake = 5000.0;
+                b_brake = 100.0;
             } else if (brake_safe) {
-                double g_s = (hard_chk + 0.20) - brake_mg; if (g_s < 0.0) g_s = 0.0;
-                double c_s = (hard_chk + 0.16) - b_mc; if (c_s < 0.0) c_s = 0.0;
-                double a_s = b_ay - ay_soft_lim; if (a_s < 0.0) a_s = 0.0;
-                b_brake = 18.0 * g_s * g_s + 20.0 * c_s * c_s + 6.0 * a_s * a_s;
+                b_brake = 0.0;
             } else {
                 double g_v = hard_chk - brake_mg; if (g_v < 0.0) g_v = 0.0;
                 double c_v = hard_chk - b_mc; if (c_v < 0.0) c_v = 0.0;
-                double a_v = b_ay - ay_hard_lim; if (a_v < 0.0) a_v = 0.0;
-                double v_v = (!stopped_ok && xb[2] > 0.10) ? (xb[2] - 0.10) : 0.0;
-                b_brake = 450.0;
-                if (g_v > 0.0) b_brake += 1800.0 * (g_v + 0.08) * (g_v + 0.08);
-                if (c_v > 0.0) b_brake += 1800.0 * (c_v + 0.08) * (c_v + 0.08);
-                if (a_v > 0.0) b_brake += 120.0 * a_v * a_v;
-                if (v_v > 0.0) b_brake += 80.0 * v_v * v_v;
+                double a_v = (b_ay > ay_lim ? (b_ay - ay_lim) : 0.0) / (rp->ay_max > 1.0 ? rp->ay_max : 1.0);
+                double v_v = (!stopped_ok && xb[2] > 0.10) ? ((xb[2] - 0.10) / (rp->v_cruise > 1.0 ? rp->v_cruise : 1.0)) : 0.0;
+                double k_v = (!kappa_ok && fabs(xb[5]) > rp->k_lim) ? ((fabs(xb[5]) - rp->k_lim) / (rp->k_lim > 0.05 ? rp->k_lim : 0.05)) : 0.0;
+                b_brake = g_v + c_v + a_v + v_v + k_v;
             }
         }
     }
@@ -1287,13 +1302,13 @@ static void eval_terminal_c(
 
     double v_road_end = eval_road_v_c(&pol_nom, xt[0]);
     double k_road_end = road_k_c(rd, xt[0]);
-    eval_lyap_c(xt, l_nom, v_road_end, k_road_end, out);
+    eval_lyap_c(xt, l_nom, v_road_end, k_road_end, rp, out);
     out->term_j_tail = j_tail;
-    out->term_b_brake = b_brake;
+    out->term_b_brake = b_brake; /* stores physical brake_violation for lexicographic ranking */
     out->term_brake_safe = brake_safe;
     out->term_brake_mg = brake_mg;
     out->term_tail_mg = tail_mg;
-    out->term_cost = j_tail + out->term_v_res + b_brake;
+    out->term_cost = j_tail + out->term_v_res;
 }
 
 /* Main exported entry point supporting both fast_mode=1 (RK2) and fast_mode=0 (exact RK4) */

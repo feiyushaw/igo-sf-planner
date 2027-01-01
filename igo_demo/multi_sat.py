@@ -907,7 +907,7 @@ class MultiSatSolver:
             term_diag: Dict[str, Any] = {
                 "mode": 0, "terminalCost": round(term_cost, 4),
                 "jTail": 0.0, "vRes": 0.0, "bBrake": 0.0,
-                "brakeSafe": True, "brakeMinGap": round(mg, 3), "tailMinGap": round(mg, 3),
+                "brakeSafe": True, "brakeViolation": 0.0, "brakeMinGap": round(mg, 3), "tailMinGap": round(mg, 3),
                 "terminalTail": [], "tailTGrid": [], "brakeCertTraj": [], "lyap": None,
             }
         else:
@@ -918,8 +918,9 @@ class MultiSatSolver:
                 "terminalCost": round(tr["terminal_cost"], 4),
                 "jTail": round(tr["j_tail"], 4),
                 "vRes": round(tr["v_res"], 4),
-                "bBrake": round(tr["b_brake"], 4),
+                "bBrake": 0.0,
                 "brakeSafe": bool(tr["brake_safe"]),
+                "brakeViolation": round(float(tr.get("brake_violation", 0.0)), 4),
                 "brakeMinGap": round(tr["brake_min_gap"], 3) if (tr["brake_min_gap"] is not None and math.isfinite(tr["brake_min_gap"])) else None,
                 "tailMinGap": round(tr["tail_min_gap"], 3) if (tr["tail_min_gap"] is not None and math.isfinite(tr["tail_min_gap"])) else None,
                 "terminalTail": tr["terminal_tail"],
@@ -1869,10 +1870,25 @@ class MultiSatSolver:
             best_exact = smooth_timing(best_exact)
         exact_cost = lambda r: r["branchScore"] + eval_consistency(r, use_consist)
 
+        def lex_key_res(r: Dict[str, Any], score: float) -> Tuple[int, int, float, float]:
+            td = r.get("terminalDiag") or {}
+            b_safe = 0 if td.get("brakeSafe", True) else 1
+            b_viol = float(td.get("brakeViolation", 0.0)) if b_safe else 0.0
+            return (0 if r["valid"] else 1, b_safe, b_viol, score)
+
         def consider(r):
             nonlocal best_exact
             r = smooth_timing(r)
-            if r["valid"] and (not best_exact or exact_cost(r) < exact_cost(best_exact) - 1e-6):
+            if not r["valid"]:
+                return
+            if not best_exact:
+                best_exact = r
+                return
+            k_new = lex_key_res(r, exact_cost(r))
+            k_old = lex_key_res(best_exact, exact_cost(best_exact))
+            if (k_new[0], k_new[1], k_new[2]) < (k_old[0], k_old[1], k_old[2]) or (
+                (k_new[0], k_new[1], k_new[2]) == (k_old[0], k_old[1], k_old[2]) and k_new[3] < k_old[3] - 1e-6
+            ):
                 best_exact = r
 
         if confirmed and self.lastBestValid and self.lastBestValid["tauLead"] <= lead_cap and abs(self.lastBestValid["tauLead"] - mc[1]) > 0.02:
@@ -2086,9 +2102,9 @@ class MultiSatSolver:
             if repair_round and round_focus and round_focus["intensity"] >= 0.45:
                 pop.sort(key=focus_sort_key)
             else:
-                pop.sort(key=lambda c: (0 if c["res"]["valid"] else 1, c["res"]["branchScore"]))
+                pop.sort(key=lambda c: lex_key_res(c["res"], c["res"]["branchScore"]))
 
-            if (pop[0]["res"]["valid"] and not elite["res"]["valid"]) or (pop[0]["res"]["valid"] == elite["res"]["valid"] and pop[0]["res"]["branchScore"] < elite["res"]["branchScore"]):
+            if lex_key_res(pop[0]["res"], pop[0]["res"]["branchScore"]) < lex_key_res(elite["res"], elite["res"]["branchScore"]):
                 elite = pop[0]
             feas_pop = [c for c in pop if c["res"]["valid"]]
             top_valid = feas_pop[:3]

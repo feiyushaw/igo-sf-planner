@@ -9,14 +9,7 @@ from igo_demo.geometry import prep_world_obs
 from igo_demo.multi_sat import risk_model
 from igo_demo.specs import SAMPLE_SPEC, curvature_limit
 from igo_demo.terminal_eval import (
-    LYAP_GAMMA1,
-    LYAP_GAMMA2,
-    LYAP_R_NOM,
-    LYAP_W1,
-    LYAP_W2,
-    LYAP_W3,
-    LYAP_WA,
-    LYAP_WV,
+    LYAP_C_SAT,
     NOMINAL_C,
     TERMINAL_MODES,
     compute_forwarding_residual_lyapunov,
@@ -25,6 +18,8 @@ from igo_demo.terminal_eval import (
     get_terminal_mode,
     run_braking_invariant_gate,
     run_nominal_terminal_rollout,
+    solve_closed_loop_lyapunov_lat,
+    solve_closed_loop_lyapunov_lon,
 )
 from igo_demo.workbench import WorkbenchEngine
 
@@ -152,26 +147,32 @@ class TestRoute2TerminalEval(unittest.TestCase):
         self.assertAlmostEqual(ly_crv["v_lon"], 0.0, places=12)
 
         # 2. Exact coordinate check and strict positivity under perturbations.
-        dl, de, dk = 0.6, 0.08, 0.03
-        ly_p = compute_forwarding_residual_lyapunov([30.0, dl, 7.0, -1.5, de, dk], 0.0, 10.0, 0.0)
-        x1 = (LYAP_R_NOM ** 2) * dl
-        x2 = (1.73 / 3.0) * LYAP_R_NOM * de
-        x3 = dk / 3.0
-        y1_exp = x1 + 2.0 * x2 + x3
-        y2_exp = x2 + x3
-        y3_exp = x3
-        self.assertAlmostEqual(ly_p["y1"], y1_exp, places=12)
-        self.assertAlmostEqual(ly_p["y2"], y2_exp, places=12)
-        self.assertAlmostEqual(ly_p["y3"], y3_exp, places=12)
-        v_lat_exp = (
-            LYAP_W1 * math.log(1.0 + LYAP_GAMMA1 * y1_exp ** 2)
-            + LYAP_W2 * math.log(1.0 + LYAP_GAMMA2 * y2_exp ** 2)
-            + 0.5 * LYAP_W3 * (y3_exp ** 2)
-        )
-        v_lon_exp = 0.5 * LYAP_WV * ((3.0 / 10.0) ** 2) + 0.5 * LYAP_WA * ((-1.5) ** 2)
-        self.assertAlmostEqual(ly_p["v_lat"], v_lat_exp, places=12)
-        self.assertAlmostEqual(ly_p["v_lon"], v_lon_exp, places=12)
-        self.assertAlmostEqual(ly_p["v_res"], v_lat_exp + v_lon_exp, places=12)
+        # 2. Exact algebraic Lyapunov equation residual A^T P + P A + Q = 0 across speeds
+        for v_test in (2.0, 6.0, 10.0, 15.0):
+            Pl = solve_closed_loop_lyapunov_lat(v_test, v_cruise=10.0, lam0=1.65, ay_max=4.5)
+            v_ratio = min(1.0, max(0.15, v_test / 10.0))
+            r = (0.20 + 0.08 * (1.0 - v_ratio)) * NOMINAL_C[3]
+            lam = (4.2 + 0.8 * (1.0 - v_ratio)) * (0.85 + 0.15 * NOMINAL_C[3])
+            A_lat = [[0.0, v_test, 0.0], [0.0, 0.0, v_test], [-lam * r * r, -1.73 * lam * r, -lam]]
+            Q_lat = [[0.24, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.35 * (v_test ** 4) / (4.5 * 4.5)]]
+            max_res_lat = max(
+                abs(Q_lat[i][j] + sum(A_lat[k][i] * Pl[k][j] + Pl[i][k] * A_lat[k][j] for k in range(3)))
+                for i in range(3) for j in range(3)
+            )
+            self.assertLess(max_res_lat, 1e-12, f"Lateral Lyapunov residual too large at v={v_test}")
+            # Positive definiteness via Sylvester minors
+            self.assertGreater(Pl[0][0], 0.0)
+            self.assertGreater(Pl[0][0] * Pl[1][1] - Pl[0][1] ** 2, 0.0)
+
+            Po = solve_closed_loop_lyapunov_lon(v_test, v_road=10.0, v_cruise=10.0)
+            gv = 2.1 + 1.6 * (1.0 - v_ratio)
+            A_lon = [[0.0, 1.0], [-4.6 * gv, -4.6]]
+            Q_lon = [[2.4 / 100.0, 0.0], [0.0, 0.08]]
+            max_res_lon = max(
+                abs(Q_lon[i][j] + sum(A_lon[k][i] * Po[k][j] + Po[i][k] * A_lon[k][j] for k in range(2)))
+                for i in range(2) for j in range(2)
+            )
+            self.assertLess(max_res_lon, 1e-13, f"Longitudinal Lyapunov residual too large at v={v_test}")
 
         for pert in (
             [30.0, 0.1, 10.0, 0.0, 0.0, 0.0],
@@ -198,19 +199,20 @@ class TestRoute2TerminalEval(unittest.TestCase):
             qm = compute_manual_quadratic_terminal([30.0, dl_val - eps, 10.0, 0.0, 0.0, 0.0], 0.0, 10.0, 0.0, 1.0)
             return (qp - qm) / (2.0 * eps)
 
-        # Theoretical upper bound on |dV/dl| for pure dl: w1 * sqrt(gamma1) * r_nom^2
-        max_grad_bound = LYAP_W1 * math.sqrt(LYAP_GAMMA1) * (LYAP_R_NOM ** 2)
-        g_lyap_1 = lyap_grad_l(1.0)
-        g_lyap_5 = lyap_grad_l(5.0)
-        g_lyap_15 = lyap_grad_l(15.0)
-        self.assertLess(g_lyap_1, max_grad_bound + 1e-3)
-        self.assertLess(g_lyap_5, g_lyap_1)
-        self.assertLess(g_lyap_15, g_lyap_5)
+        # Exact peak gradient of c * ln(1 + p00 * dl^2 / c) is sqrt(c * p00)
+        p00 = solve_closed_loop_lyapunov_lat(10.0)[0][0]
+        max_grad_bound = math.sqrt(LYAP_C_SAT * p00)
+        g_lyap_2 = lyap_grad_l(2.0)
+        g_lyap_8 = lyap_grad_l(8.0)
+        g_lyap_20 = lyap_grad_l(20.0)
+        self.assertLessEqual(g_lyap_2, max_grad_bound + 1e-3)
+        self.assertLess(g_lyap_8, g_lyap_2)
+        self.assertLess(g_lyap_20, g_lyap_8)
 
-        g_quad_1 = quad_grad_l(1.0)
-        g_quad_15 = quad_grad_l(15.0)
-        self.assertAlmostEqual(g_quad_15 / g_quad_1, 15.0, places=3)
-        self.assertGreater(g_quad_15, 20.0 * g_lyap_15)
+        g_quad_2 = quad_grad_l(2.0)
+        g_quad_20 = quad_grad_l(20.0)
+        self.assertAlmostEqual(g_quad_20 / g_quad_2, 10.0, places=3)
+        self.assertGreater(g_quad_20, 40.0 * g_lyap_20)
 
     def test_layer1_braking_gate_open_road_pass(self) -> None:
         _, solver, env = _make_straight_solver_and_env(obs_raw=[], v_cruise=10.0)
@@ -246,7 +248,8 @@ class TestRoute2TerminalEval(unittest.TestCase):
             g = run_braking_invariant_gate(x_n, 0.0, [0.0, 0.0], env, solver, fast_mode=fast_mode)
             self.assertFalse(g["fast_passed"], f"fast_mode={fast_mode} must NOT fast-pass cliff obstacle")
             self.assertFalse(g["brake_safe"], f"fast_mode={fast_mode} must fail braking gate")
-            self.assertGreater(g["b_brake"], 400.0)
+            self.assertEqual(g["b_brake"], 0.0, "Lexicographic gate must NOT inject magic additive penalty")
+            self.assertGreater(g["brake_violation"], 0.0)
             self.assertLessEqual(g["brake_min_gap"], env["m"]["hard"])
             if fast_mode:
                 self.assertEqual(g["brake_cert_traj"], [])
@@ -259,7 +262,8 @@ class TestRoute2TerminalEval(unittest.TestCase):
         x_n = [40.0, -2.5, 10.0, 0.0, -0.45, -0.04]
         g = run_braking_invariant_gate(x_n, 0.0, [0.0, 0.0], env, solver, fast_mode=False)
         self.assertFalse(g["brake_safe"])
-        self.assertGreater(g["b_brake"], 400.0)
+        self.assertEqual(g["b_brake"], 0.0)
+        self.assertGreater(g["brake_violation"], 0.0)
         self.assertLessEqual(g["brake_min_curb"], env["m"]["hard"])
 
     def test_layers_2_3_and_full_3layer_on_real_presets(self) -> None:
@@ -369,23 +373,10 @@ class TestRoute2TerminalEval(unittest.TestCase):
 
     def test_phase2_adaptive_nominal_lane_and_fixed_time_horizon(self) -> None:
         from igo_demo.terminal_eval import _nominal_l_target
-        # Adaptive nominal target snaps to left lane (+2.45) when left is clear and center blocked
-        env_blk = {
-            "p": {"v_cruise": 10.0},
-            "obs": [{"s": 48.0, "l": 0.0, "len": 4.5, "wid": 2.0}],
-            "peer": None,
-        }
-        self.assertAlmostEqual(_nominal_l_target(env_blk, [40.0, 2.2, 10.0, 0.0, 0.0, 0.0]), 2.45)
-        # If left lane is also blocked ahead, falls back to 0.0
-        env_both = {
-            "p": {"v_cruise": 10.0},
-            "obs": [
-                {"s": 48.0, "l": 0.0, "len": 4.5, "wid": 2.0},
-                {"s": 50.0, "l": 2.4, "len": 4.5, "wid": 2.0},
-            ],
-            "peer": None,
-        }
-        self.assertAlmostEqual(_nominal_l_target(env_both, [40.0, 2.2, 10.0, 0.0, 0.0, 0.0]), 0.0)
+        # Geometry-derived nearest straight lane center (split strictly by physical divider l = 1.25)
+        env_open = {"p": {"v_cruise": 10.0}, "obs": [], "peer": None}
+        self.assertAlmostEqual(_nominal_l_target(env_open, [40.0, 2.2, 10.0, 0.0, 0.0, 0.0]), 2.5)
+        self.assertAlmostEqual(_nominal_l_target(env_open, [40.0, 0.8, 10.0, 0.0, 0.0, 0.0]), 0.0)
 
         # Fixed-time horizon mode (igo_horizon_mode=1, T_plan=3.5s) stops cleanly without HORIZON fail
         eng = WorkbenchEngine(preset_index=2)

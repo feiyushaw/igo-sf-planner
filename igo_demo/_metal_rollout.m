@@ -738,15 +738,7 @@ kernel void metal_batch_rollout(
 
     /* Route-2 terminal evaluation on GPU */
     float end_clear = x[0] >= p.last_vis_s ? 1.0f : 0.05f;
-    float l_nom = 0.0f;
-    if (x[1] > 1.25f) {
-        bool lb = false, cb = false;
-        for (int i = 0; i < p.n_obs; i++) {
-            if (obs[i].s >= x[0] - 2.0f && obs[i].s <= x[0] + 22.0f && obs[i].l > 1.15f) lb = true;
-            if (obs[i].s >= x[0] - 2.0f && obs[i].s <= x[0] + 26.0f && fabs(obs[i].l) < 1.35f) cb = true;
-        }
-        if (!lb && (cb || x[1] > 1.85f)) l_nom = 2.45f;
-    }
+    float l_nom = (x[1] >= 1.25f) ? 2.5f : 0.0f;
 
     float term_cost = 0.0f, j_tail = 0.0f, v_res = 0.0f, b_brake = 0.0f;
     int brake_safe = 1;
@@ -789,23 +781,19 @@ kernel void metal_batch_rollout(
             }
             brake_mg = bmg;
             float hchk = p.hard + 0.015f;
-            float ays = p.ay_max * 1.02f, ayh = p.ay_max * 1.08f;
+            float ay_lim = p.ay_max * 1.05f;
             bool sok = xb[2] <= 0.10f;
             bool kok = fabs(xb[5]) <= p.k_lim + 1e-5f;
-            brake_safe = (sok && kok && bmg > hchk && bmc > hchk && bay <= ayh) ? 1 : 0;
+            brake_safe = (sok && kok && bmg > hchk && bmc > hchk && bay <= ay_lim) ? 1 : 0;
             if (brake_safe) {
-                float gs = max(0.0f, hchk + 0.20f - bmg);
-                float cs = max(0.0f, hchk + 0.16f - bmc);
-                float as = max(0.0f, bay - ays);
-                b_brake = 18.0f * gs * gs + 20.0f * cs * cs + 6.0f * as * as;
+                b_brake = 0.0f;
             } else {
                 float gv = max(0.0f, hchk - bmg);
                 float cv = max(0.0f, hchk - bmc);
-                float av = max(0.0f, bay - ayh);
-                float vv = !sok ? max(0.0f, xb[2] - 0.10f) : 0.0f;
-                b_brake = 450.0f + (gv > 0.0f ? 1800.0f * (gv + 0.08f) * (gv + 0.08f) : 0.0f)
-                        + (cv > 0.0f ? 1800.0f * (cv + 0.08f) * (cv + 0.08f) : 0.0f)
-                        + 120.0f * av * av + 80.0f * vv * vv;
+                float av = max(0.0f, bay - ay_lim) / max(1.0f, p.ay_max);
+                float vv = !sok ? max(0.0f, xb[2] - 0.10f) / max(1.0f, p.v_cruise) : 0.0f;
+                float kv = !kok ? max(0.0f, fabs(xb[5]) - p.k_lim) / max(0.05f, p.k_lim) : 0.0f;
+                b_brake = gv + cv + av + vv + kv;
             }
         }
         /* Layer 2: Frozen nominal rollout (NOMINAL_C) */
@@ -848,18 +836,43 @@ kernel void metal_batch_rollout(
             step_plant_rk2_m(xt, urt, p, ht);
             bt[0] = bnt[0]; bt[1] = bnt[1]; wt = ut[1]; lft = lfn; tau_loc += ht;
         }
-        /* Layer 3: Residual Lyapunov */
+        /* Layer 3: Exact Closed-Form Continuous Lyapunov Solution (zero magic weights) */
         float kr_e = eval_road_k(xt[0], p);
         float vr_e = min(p.v_cruise, fabs(kr_e) > 0.002f ? sqrt(0.80f * p.ay_max / fabs(kr_e)) : p.v_cruise);
         float dl = xt[1] - l_nom;
+        float de = xt[4];
         float dk = xt[5] - kr_e / max(0.35f, 1.0f - kr_e * xt[1]);
-        float x1 = 0.7225f * dl, x2 = (1.73f / 3.0f) * 0.85f * xt[4], x3 = dk / 3.0f;
+        float v_eff = max(1.5f, xt[2]);
+        float vc2 = max(2.0f, p.v_cruise);
+        float vr_lat = clamp_f(v_eff / vc2, 0.15f, 1.0f);
+        float r_l = (0.20f + 0.08f * (1.0f - vr_lat)) * (p.lam / 1.65f) * NOMINAL_C[3];
+        float lam_l = (4.2f + 0.8f * (1.0f - vr_lat)) * (0.85f + 0.15f * NOMINAL_C[3]);
+        float a0 = lam_l * r_l * r_l, a1 = 1.73f * lam_l * r_l, a2 = lam_l;
+        float q2 = 0.35f * (v_eff * v_eff * v_eff * v_eff) / max(1.0f, p.ay_max * p.ay_max);
+        float p02 = 0.24f / (2.0f * a0);
+        float delta = max(1e-6f, a1 * a2 - a0 * v_eff);
+        float p12 = (a2 * (a2 * p02) + a0 * (0.5f * q2)) / delta;
+        float p22 = (v_eff * (a2 * p02) + a1 * (0.5f * q2)) / delta;
+        float p01 = (a0 * p22 + a2 * p02) / v_eff;
+        float p00 = (a0 * p12 + a1 * p02) / v_eff;
+        float p11 = (a1 * p22 + a2 * p12 - v_eff * p02) / v_eff;
+        float q_lat = max(0.0f, p00 * dl * dl + p11 * de * de + p22 * dk * dk + 2.0f * (p01 * dl * de + p02 * dl * dk + p12 * de * dk));
+
+        float vr_lon = clamp_f(max(0.0f, xt[2]) / vc2, 0.15f, 1.0f);
+        float b0 = 4.6f * (2.1f + 1.6f * (1.0f - vr_lon)), b1 = 4.6f;
+        float qv = 2.4f / max(9.0f, vr_e * vr_e);
+        float pva = qv / (2.0f * b0);
+        float paa = (0.08f + 2.0f * pva) / (2.0f * b1);
+        float pvv = b0 * paa + b1 * pva;
+        float dv = min(0.0f, xt[2] - vr_e);
+        float q_lon = max(0.0f, pvv * dv * dv + 2.0f * pva * dv * xt[3] + paa * xt[3] * xt[3]);
+
+        lvlat = log(1.0f + q_lat);
+        lvlon = log(1.0f + q_lon);
+        v_res = log(1.0f + q_lat + q_lon);
+        float x1 = r_l * r_l * dl, x2 = (1.73f / 3.0f) * r_l * de, x3 = dk / 3.0f;
         ly1 = x1 + 2.0f * x2 + x3; ly2 = x2 + x3; ly3 = x3;
-        lvlat = 0.60f * log(1.0f + 200.0f * ly1 * ly1) + 0.45f * log(1.0f + 120.0f * ly2 * ly2) + 22.5f * ly3 * ly3;
-        float vd_e = max(0.0f, vr_e - xt[2]) / max(3.0f, vr_e);
-        lvlon = 0.60f * vd_e * vd_e + 0.04f * xt[3] * xt[3];
-        v_res = lvlat + lvlon;
-        term_cost = j_tail + v_res + b_brake;
+        term_cost = j_tail + v_res;
     }
 
     o.valid = (reason == 0) ? 1 : 0;

@@ -210,13 +210,23 @@ class GMMState:
         mode_best: List[Optional[Dict[str, Any]]] = [None, None, None]
         mode_feas_cnt: List[int] = [0, 0, 0]
 
+        def _mode_lex_key(c: Dict[str, Any]) -> Tuple[int, float, float]:
+            td = c["res"].get("terminalDiag") or {}
+            bs = 0 if td.get("brakeSafe", True) else 1
+            bv = float(td.get("brakeViolation", 0.0)) if bs else 0.0
+            return (bs, bv, float(c["res"]["branchScore"]))
+
+        mode_brake_safe: List[bool] = [False, False, False]
         for k in range(GMM_K):
-            feas = sorted(mode_feas[k], key=lambda c: c["res"]["branchScore"])
+            feas = sorted(mode_feas[k], key=_mode_lex_key)
             mode_feas_cnt[k] = len(feas)
             if feas:
                 mode_best[k] = feas[0]
                 mode_scores[k] = float(feas[0]["res"]["branchScore"])
-                pool = feas
+                mode_brake_safe[k] = bool((feas[0]["res"].get("terminalDiag") or {}).get("brakeSafe", True))
+                # Prefer brakeSafe candidates strictly inside this homotopy mode
+                safe_feas = [c for c in feas if (c["res"].get("terminalDiag") or {}).get("brakeSafe", True)]
+                pool = safe_feas if safe_feas else feas
                 mu_eff = max(1, min(len(pool), max(2, int(len(pool) * 0.50))))
             else:
                 # Mode k currently has no feasible sample: gently pull toward homotopy anchor with healthy sigma
@@ -266,16 +276,17 @@ class GMMState:
             sw = sum(raw_w)
             self.weights = [w / sw for w in raw_w]
 
-        # Hysteresis active-mode selection (prevents frame-to-frame left/right oscillation!)
+        # Hysteresis active-mode selection with lexicographic Layer-1 safety priority
         prev_mode = self.active_mode
         hyst_held = False
         chosen_mode = prev_mode
         if valid_modes:
-            best_raw_mode = min(valid_modes, key=lambda k: float(mode_scores[k]))  # type: ignore[arg-type]
-            if prev_mode in valid_modes and best_raw_mode != prev_mode:
+            safe_modes = [k for k in valid_modes if mode_brake_safe[k]]
+            cand_modes = safe_modes if safe_modes else valid_modes
+            best_raw_mode = min(cand_modes, key=lambda k: float(mode_scores[k]))  # type: ignore[arg-type]
+            if prev_mode in cand_modes and best_raw_mode != prev_mode:
                 j_prev = float(mode_scores[prev_mode])  # type: ignore[arg-type]
                 j_best = float(mode_scores[best_raw_mode])  # type: ignore[arg-type]
-                # Require challenger to beat incumbent by hyst_margin
                 if j_best >= j_prev - hyst_margin:
                     chosen_mode = prev_mode
                     hyst_held = True

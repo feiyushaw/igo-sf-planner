@@ -2431,14 +2431,15 @@
     const modeLabels = ['0 原版', '1 二次型Qf', '2 前推+Lyap', '3 完整三层'];
     cEl.textContent = `${(td.terminalCost ?? 0).toFixed(2)} / ${(td.jTail ?? 0).toFixed(2)}`;
     lEl.textContent = `${(td.vRes ?? 0).toFixed(3)}`;
-    bEl.textContent = td.mode === 3 ? (td.brakeSafe ? 'SAFE ✓' : `FAIL (${(td.bBrake ?? 0).toFixed(0)})`) : '未启用';
+    bEl.textContent = td.mode === 3 ? (td.brakeSafe ? 'SAFE ✓' : `FAIL (viol=${(td.brakeViolation ?? 0).toFixed(2)})`) : '未启用';
     bEl.style.color = td.mode === 3 ? (td.brakeSafe ? '#0f766e' : '#dc2626') : '#64748b';
 
     const lines = [];
     const ly = td.lyap;
-    lines.push(`路线2 · ${modeLabels[td.mode] || td.mode} · J_term=${(td.terminalCost ?? 0).toFixed(3)} (Tail=${(td.jTail ?? 0).toFixed(3)}, V_res=${(td.vRes ?? 0).toFixed(3)}, B_brk=${(td.bBrake ?? 0).toFixed(1)})`);
+    lines.push(`路线2 · ${modeLabels[td.mode] || td.mode} · J_term=${(td.terminalCost ?? 0).toFixed(3)} (Tail=${(td.jTail ?? 0).toFixed(3)}, V_lyap=${(td.vRes ?? 0).toFixed(3)}, 字典序门控=${td.brakeSafe ? 'PASS' : 'FAIL'})`);
     if (ly) {
-      lines.push(`前推坐标 · y1=${ly.y1.toFixed(3)} y2=${ly.y2.toFixed(3)} y3=${ly.y3.toFixed(3)} (lat=${ly.v_lat.toFixed(3)} lon=${ly.v_lon.toFixed(3)})`);
+      const pTxt = ly.p_lat_diag ? ` P_lat=[${ly.p_lat_diag.join(',')}]` : '';
+      lines.push(`Lyapunov解 · y=(${ly.y1.toFixed(3)},${ly.y2.toFixed(3)},${ly.y3.toFixed(3)})${pTxt}`);
     }
     const gmm = viewCtx.plan?.best?.channels?.gmm;
     if (gmm && gmm.enabled) {
