@@ -1,0 +1,1388 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>自动驾驶避障试验台 · 讽刺版</title>
+  <style>
+    :root {
+      --bg-chassis: #ecebe6;
+      --bg-panel: #f7f6f2;
+      --bg-canvas: #ffffff;
+      --bg-bar: #1f2328;
+      --border: #c9c5bb;
+      --border-soft: #dedbd3;
+      --ink: #1b1e23;
+      --ink-2: #4b525c;
+      --muted: #767d87;
+
+      /* 4-Layer Architecture Color Semantics */
+      --c-plant: #1e3a5f;     /* Plant Truth */
+      --bg-plant: #eef3f8;
+      --c-sensor: #b45309;    /* Sensor Observation & Error */
+      --bg-sensor: #fef6e8;
+      --c-method: #1d4ed8;    /* Planning and feedback */
+      --bg-method: #eff4ff;
+      --c-ctrl: #b91c1c;      /* Control Effort & Actuator */
+      --bg-ctrl: #fef2f2;
+
+      --sat-on: #c2410c;
+      --sat-bg: #ffedd5;
+      --lin-on: #15803d;
+      --lin-bg: #dcfce7;
+      --mono: "DejaVu Sans Mono", "JetBrains Mono", Consolas, monospace;
+      --sans: "Noto Sans CJK SC", "Alibaba PuHuiTi", -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg-chassis);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 12.5px;
+      line-height: 1.42;
+      overflow: hidden;
+    }
+
+    /* Top Instrument Bar */
+    .topbar {
+      height: 44px;
+      background: var(--bg-bar);
+      color: #f3f4f6;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      border-bottom: 1px solid #0d1014;
+      user-select: none;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-weight: 600;
+      font-size: 13px;
+    }
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #22c55e;
+      border: 1px solid #14532d;
+    }
+    .status-dot.paused {
+      background: #f59e0b;
+      border-color: #78350f;
+    }
+    .brand-sub {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: #9ca3af;
+      font-weight: 400;
+    }
+
+    .edition {
+      color: #ffd591;
+      border: 1px solid #926831;
+      background: #49371f;
+      border-radius: 3px;
+      font-size: 10.5px;
+      padding: 1px 6px;
+      font-weight: 500;
+    }
+    .controller-picker, .yaw-picker {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    .controller-picker { font-size: 11px; color: #cbd5e1; }
+    .controller-picker select {
+      background: #293a51;
+      color: #f1f7ff;
+      padding: 3px 7px;
+      border: 1px solid #526c8d;
+      border-radius: 4px;
+      font: 600 12px var(--sans);
+      cursor: pointer;
+    }
+    .yaw-picker { color: #115e59; font-weight: 600; font-size: 11px; }
+    .yaw-picker select {
+      font: 500 11px var(--sans);
+      color: #115e59;
+      border: 1px solid #80bcb4;
+      background: #f0fdfa;
+      border-radius: 3px;
+      cursor: pointer;
+      padding: 1px 4px;
+    }
+    .stage-tools .yaw-picker { margin-right: 6px; }
+    .seg-btn:disabled { cursor: not-allowed; opacity: .56; }
+    .yaw-result { font-size: 10.5px; color: #115e59; }
+    .transport {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .t-btn {
+      background: #30363d;
+      color: #e6edf3;
+      border: 1px solid #484f58;
+      border-radius: 3px;
+      padding: 4px 9px;
+      font-family: var(--sans);
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .t-btn:hover { background: #3d444d; }
+    .t-btn.primary { background: #1d4ed8; border-color: #2563eb; color: #ffffff; }
+    .t-btn.primary:hover { background: #1e40af; }
+    .t-btn.warn { background: #7c2d12; border-color: #9a3412; color: #ffedd5; }
+    .t-btn.warn:hover { background: #9a3412; }
+
+    /* Sub-header: 4-Layer Closed-Loop Signal Flow Strip */
+    .flow-bar {
+      height: 30px;
+      background: #f3f2ed;
+      border-bottom: 1px solid var(--border);
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--ink-2);
+    }
+    .flow-chain {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: nowrap;
+      overflow: hidden;
+    }
+    .layer-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 1px 7px;
+      border-radius: 2px;
+      font-weight: 600;
+      font-size: 10.5px;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .pill-plant { background: var(--bg-plant); color: var(--c-plant); border-color: #bfd1e5; }
+    .pill-sensor { background: var(--bg-sensor); color: var(--c-sensor); border-color: #f3d299; }
+    .pill-method { background: var(--bg-method); color: var(--c-method); border-color: #bfdbfe; }
+    .pill-ctrl { background: var(--bg-ctrl); color: var(--c-ctrl); border-color: #fecaca; }
+    .flow-arrow { font-family: var(--mono); color: #94a3b8; font-weight: 700; }
+    .obs-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      font-size: 11px;
+      color: var(--ink);
+      user-select: none;
+    }
+
+    /* Main Workspace Layout */
+    .workspace {
+      display: grid;
+      grid-template-columns: 326px 1fr;
+      height: calc(100vh - 74px);
+    }
+
+    /* Left Parameter Rack */
+    .sidebar {
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border);
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .rack-section {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-left-width: 3px;
+      border-radius: 2px;
+      padding: 8px 10px;
+    }
+    .rack-section.sec-preset { border-left-color: #475569; }
+    .rack-section.sec-obs    { border-left-color: #0f766e; background: #f8fffe; }
+    .rack-section.sec-plant  { border-left-color: var(--c-plant); }
+    .obs-form-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 5px;
+      margin: 6px 0;
+    }
+    .obs-field {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      font-size: 10px;
+      color: var(--muted);
+    }
+    .obs-field input {
+      width: 100%;
+      padding: 2px 4px;
+      font-family: var(--mono);
+      font-size: 11px;
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      background: #fff;
+      color: var(--ink);
+    }
+    .obs-btn-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr 0.72fr;
+      gap: 5px;
+      margin-top: 6px;
+    }
+    .obs-btn {
+      padding: 4px 6px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      background: #fff;
+      color: var(--ink);
+      cursor: pointer;
+    }
+    .obs-btn.primary { background: #0f766e; color: #fff; border-color: #0f766e; }
+    .obs-btn.primary:hover { background: #115e59; }
+    .obs-btn.warn { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
+    .obs-btn:hover { filter: brightness(0.97); }
+    .obs-stat-bar {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 4px;
+      margin-top: 7px;
+      padding-top: 6px;
+      border-top: 1px dashed #cbd5e1;
+      font-size: 10px;
+      text-align: center;
+    }
+    .obs-stat-cell {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 2px;
+      padding: 3px 4px;
+    }
+    .obs-stat-cell b {
+      display: block;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: #0f172a;
+    }
+    /* Crisp Toggle Switch & Stage Camera Toolbar */
+    .switch-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: #fff;
+      border: 1px solid #cbd5e1;
+      border-radius: 4px;
+      padding: 4px 8px;
+      margin-bottom: 5px;
+    }
+    .switch-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      font-size: 11px;
+      font-weight: 600;
+      color: #0f172a;
+      user-select: none;
+    }
+    .switch-input { display: none; }
+    .switch-track {
+      position: relative;
+      width: 32px;
+      height: 17px;
+      border-radius: 999px;
+      background: #cbd5e1;
+      transition: background 0.16s ease;
+      flex-shrink: 0;
+    }
+    .switch-track::after {
+      content: "";
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 13px;
+      height: 13px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+      transition: transform 0.16s ease;
+    }
+    .switch-input:checked + .switch-track { background: #0f766e; }
+    .switch-input:checked + .switch-track::after { transform: translateX(15px); }
+    .switch-state {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 3px;
+      background: #f1f5f9;
+      color: #64748b;
+    }
+    .switch-state.on { background: #ccfbf1; color: #0f766e; }
+    .stage-tools {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+    .cam-btn {
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 1px 6px;
+      height: 20px;
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      background: #fff;
+      color: var(--ink);
+      cursor: pointer;
+    }
+    .cam-btn:hover { background: #f1f5f9; }
+    .cam-readout {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--ink-2);
+      min-width: 34px;
+      text-align: center;
+    }
+    .rack-section.sec-sensor { border-left-color: var(--c-sensor); }
+    .rack-section.sec-method { border-left-color: var(--c-method); }
+    .rack-section.sec-ctrl   { border-left-color: var(--c-ctrl); }
+
+    .rack-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      color: var(--ink);
+      border-bottom: 1px solid var(--border-soft);
+      padding-bottom: 4px;
+      margin: 0 0 7px 0;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .rack-note {
+      font-size: 10.5px;
+      color: var(--muted);
+      margin: -3px 0 7px 0;
+      line-height: 1.35;
+    }
+
+    /* Preset Grid */
+    .preset-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 5px;
+    }
+    .preset-btn {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      padding: 4px 6px;
+      font-size: 11px;
+      color: var(--ink);
+      cursor: pointer;
+      text-align: left;
+      line-height: 1.28;
+    }
+    .preset-btn:hover { border-color: var(--ink-2); background: #eae8e0; }
+    .preset-btn small {
+      display: block;
+      font-family: var(--mono);
+      font-size: 9.5px;
+      color: var(--muted);
+    }
+
+    /* Segmented Switch */
+    .seg-group { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+    .seg-btn {
+      text-align: left;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      padding: 5px 7px;
+      font-family: var(--sans);
+      font-size: 11.5px;
+      color: var(--ink);
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .seg-btn:hover { background: #efeee8; }
+    .seg-btn.active {
+      background: var(--bg-method);
+      border-color: var(--c-method);
+      color: #163a9e;
+      font-weight: 600;
+    }
+    .seg-code { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+    .seg-btn.active .seg-code { color: var(--c-method); }
+
+    /* IGO Moderation V1 Control & Diagnostics */
+    .mod-box {
+      margin: 6px 0 9px;
+      padding: 7px 8px;
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-radius: 3px;
+      font-size: 10.5px;
+      color: var(--ink-2);
+    }
+    .mod-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      margin-bottom: 5px;
+      font-weight: 700;
+      color: var(--c-method);
+    }
+    .mod-hdr-tags { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .mod-scope {
+      font-family: var(--mono);
+      font-size: 9px;
+      font-weight: 600;
+      padding: 1px 4px;
+      border-radius: 2px;
+      background: #e0e7ff;
+      color: #3730a3;
+      border: 1px solid #c7d2fe;
+    }
+    .mod-view-tag {
+      font-family: var(--mono);
+      font-size: 9px;
+      font-weight: 700;
+      padding: 1px 4px;
+      border-radius: 2px;
+      background: #dcfce7;
+      color: #15803d;
+      border: 1px solid #86efac;
+    }
+    .mod-view-tag.hist {
+      background: #fef3c7;
+      color: #b45309;
+      border-color: #fcd34d;
+    }
+    .mod-seg {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 4px;
+      margin-bottom: 6px;
+    }
+    .mod-btn {
+      padding: 4px 2px;
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      background: #fff;
+      color: var(--ink);
+      cursor: pointer;
+      text-align: center;
+      line-height: 1.2;
+    }
+    .mod-btn:hover { background: #efeee8; }
+    .mod-btn.active {
+      background: var(--bg-method);
+      border-color: var(--c-method);
+      color: #163a9e;
+      font-weight: 700;
+    }
+    .mod-stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      margin-bottom: 5px;
+      text-align: center;
+      font-size: 9.5px;
+    }
+    .mod-stat {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 2px;
+      padding: 3px 3px;
+    }
+    .mod-stat b {
+      display: block;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #0f172a;
+      font-variant-numeric: tabular-nums;
+    }
+    .mod-diag {
+      background: #fff;
+      border: 1px solid #e2e8f0;
+      border-radius: 2px;
+      padding: 4px 6px;
+      font-family: var(--mono);
+      font-size: 10px;
+      line-height: 1.48;
+      color: #334155;
+      white-space: pre-line;
+      word-break: break-word;
+    }
+    .mod-note {
+      margin-top: 4px;
+      font-size: 9.5px;
+      line-height: 1.35;
+      color: var(--muted);
+    }
+    .focus-seg {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      margin-bottom: 6px;
+    }
+    .focus-btn {
+      padding: 4px 2px;
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      background: #fff;
+      color: var(--ink);
+      cursor: pointer;
+      text-align: center;
+      line-height: 1.2;
+    }
+    .focus-btn:hover { background: #efeee8; }
+    .focus-btn.active {
+      background: var(--bg-method);
+      border-color: var(--c-method);
+      color: #163a9e;
+      font-weight: 700;
+    }
+    .weave-btn {
+      padding: 4px 2px;
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      background: #fff;
+      color: var(--ink);
+      cursor: pointer;
+      text-align: center;
+      line-height: 1.2;
+    }
+    .weave-btn:hover { background: #efeee8; }
+    .weave-btn.active {
+      background: var(--bg-method);
+      border-color: var(--c-method);
+      color: #163a9e;
+      font-weight: 700;
+    }
+    .route-btn {
+      padding: 4px 2px;
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      background: #fff;
+      color: var(--ink);
+      cursor: pointer;
+      text-align: center;
+      line-height: 1.2;
+    }
+    .route-btn:hover { background: #efeee8; }
+    .route-btn.active {
+      background: var(--bg-method);
+      border-color: var(--c-method);
+      color: #163a9e;
+      font-weight: 700;
+    }
+    .guide-signals { display:grid; grid-template-columns:minmax(52px,1.15fr) repeat(3,1fr); gap:3px; align-items:center; margin:6px 0; font-size:10.5px; font-variant-numeric:tabular-nums; }
+    .guide-signals[hidden] { display:none; }
+    .guide-signals > * { line-height:1.6; }
+    .guide-signals > b { color:var(--muted); font-weight:500; }
+    .guide-signals > span { text-align:center; border-radius:2px; background:linear-gradient(90deg,var(--bar) var(--fill),#f3f5f7 var(--fill)); }
+    .guide-signals > span:nth-child(4n+2) { --bar:#d9e6f4; }
+    .guide-signals > span:nth-child(4n+3) { --bar:#ffe2b8; }
+    .guide-signals > span:nth-child(4n) { --bar:#bce8df; }
+    .guidance-btn, .bay-btn {
+      padding: 4px 2px;
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      background: #fff;
+      color: var(--ink);
+      cursor: pointer;
+      text-align: center;
+      line-height: 1.2;
+    }
+    .guidance-btn:hover, .bay-btn:hover { background: #efeee8; }
+    .guidance-btn.active, .bay-btn.active {
+      background: var(--bg-method);
+      border-color: var(--c-method);
+      color: #163a9e;
+      font-weight: 700;
+    }
+    .bay-perm-row {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 6px;
+      font-size: 10.5px;
+      color: #334155;
+      font-weight: 600;
+    }
+    .bay-seg {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 4px;
+    }
+    .bay-btn.active[data-bay="1"] {
+      background: #fef3c7;
+      border-color: #d97706;
+      color: #92400e;
+    }
+
+    /* Parameter Sliders */
+    .param-row { margin-bottom: 7px; }
+    .param-row:last-child { margin-bottom: 0; }
+    .param-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 2px;
+      font-size: 11.5px;
+    }
+    .param-name { color: var(--ink); }
+    .param-name code { font-family: var(--mono); font-size: 11px; color: var(--ink-2); }
+    .steering-limits {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 2px;
+      padding: 5px 6px;
+      background: var(--bg-panel);
+      font-size: 10.5px;
+      line-height: 1.5;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink-2);
+    }
+    .steering-limits b { color: var(--ink); }
+    .steering-limits .cam-btn:disabled { color: var(--muted); cursor: default; }
+    #controlCurvature { width: 82px; }
+    .param-num {
+      width: 68px;
+      font-family: var(--mono);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      padding: 1px 4px;
+      background: var(--bg-panel);
+      color: var(--ink);
+    }
+    input[type="range"] {
+      width: 100%;
+      margin: 0;
+      accent-color: #334155;
+      cursor: pointer;
+      height: 15px;
+    }
+    .sec-plant input[type="range"]  { accent-color: var(--c-plant); }
+    .sec-sensor input[type="range"] { accent-color: var(--c-sensor); }
+    .sec-method input[type="range"] { accent-color: var(--c-method); }
+    .sec-ctrl input[type="range"]   { accent-color: var(--c-ctrl); }
+
+    /* Saturation Layer LED Monitor */
+    .sat-list { display: flex; flex-direction: column; gap: 5px; }
+    .sat-row {
+      display: grid;
+      grid-template-columns: 104px 1fr 36px 42px;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-variant-numeric: tabular-nums;
+    }
+    .sat-bar-wrap {
+      height: 7px;
+      background: #e5e7eb;
+      border: 1px solid #cbd5e1;
+    }
+    .sat-bar-fill { height: 100%; width: 0%; background: var(--lin-on); }
+    .sat-bar-fill.saturated { background: var(--sat-on); }
+    .sat-badge {
+      text-align: center;
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1px 2px;
+      border-radius: 2px;
+      background: var(--lin-bg);
+      color: var(--lin-on);
+      border: 1px solid #bbf7d0;
+    }
+    .sat-badge.saturated {
+      background: var(--sat-bg);
+      color: var(--sat-on);
+      border-color: #fdba74;
+    }
+
+    /* Right Main Display Area */
+    .main-area {
+      display: grid;
+      grid-template-rows: 1fr 30px;
+      height: 100%;
+      overflow: hidden;
+    }
+    .display-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      grid-template-rows: 1.48fr 1fr;
+      gap: 9px;
+      padding: 9px;
+      overflow: hidden;
+    }
+
+    .stage-col {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      min-height: 0;
+      min-width: 0;
+    }
+    .instrument-card {
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      min-width: 0;
+      flex: 1;
+    }
+    .card-hdr {
+      height: 29px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      padding: 0 9px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink);
+      gap: 6px;
+    }
+    .card-hdr-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+    .mini-tag {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 2px;
+      border: 1px solid transparent;
+      flex-shrink: 0;
+    }
+    .canvas-wrap { position: relative; flex: 1; min-height: 0; }
+    .canvas-wrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; user-select: none; }
+
+    /* Scrubber + Telemetry Box (Compact Single-Row Strip Below 2D Stage) */
+    .telemetry-box {
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      padding: 5px 9px;
+      flex: 0 0 auto;
+      display: grid;
+      grid-template-columns: 1.0fr 1.55fr;
+      align-items: center;
+      gap: 10px;
+    }
+    .scrubber-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 0;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--ink-2);
+    }
+    .scrubber-row input[type="range"] { flex: 1; }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 5px;
+    }
+    .metric-cell {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-soft);
+      padding: 3px 6px;
+    }
+    .metric-lbl { font-size: 9.5px; color: var(--muted); font-family: var(--mono); }
+    .metric-val {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+    .metric-val.danger { color: var(--c-ctrl); }
+
+    /* Bottom 1x4 Oscilloscope Strip */
+    .scope-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      grid-template-rows: 1fr;
+      gap: 8px;
+      min-height: 0;
+      min-width: 0;
+    }
+    .scope-card {
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      min-width: 0;
+    }
+    .scope-card .card-hdr {
+      height: auto;
+      min-height: 28px;
+      padding: 3px 7px;
+      flex-wrap: wrap;
+      row-gap: 2px;
+    }
+    .scope-legend {
+      display: flex;
+      gap: 5px;
+      font-family: var(--mono);
+      font-size: 9px;
+      font-weight: 400;
+      flex-shrink: 0;
+    }
+    .leg-item { display: inline-flex; align-items: center; gap: 3px; }
+    .leg-swatch { width: 10px; height: 2px; display: inline-block; }
+
+    /* Bottom Status Strip */
+    .bottom-strip {
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border);
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--ink-2);
+      font-variant-numeric: tabular-nums;
+    }
+    .model-eq-bar { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 65%; }
+    .main-area, .display-grid { grid-template-columns: minmax(0, 1fr); }
+    .bottom-strip, #hoverReadout, .scrubber-row input, .metric-cell, .metrics-grid { min-width: 0; }
+    #hoverReadout, .metric-lbl { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+    .bottom-strip { gap: 12px; }
+    .obs-toggle { white-space: nowrap; flex-shrink: 0; }
+    @media (max-width: 1230px) {
+      .telemetry-box { grid-template-columns: minmax(165px, 0.83fr) minmax(0, 1.95fr); }
+      .metric-cell { padding: 3px 4px; }
+      .metric-val { font-size: 10.5px; }
+      .scrubber-row { gap: 4px; }
+      #timeReadout { min-width: 76px !important; }
+      .flow-chain { gap: 4px; }
+      .layer-pill { padding-inline: 4px; font-size: 10px; }
+      .obs-toggle { font-size: 10px; }
+    }
+    @media (max-width: 1110px) {
+      .flow-chain, .obs-toggle { zoom: .91; }
+      .scope-card .card-hdr-left { font-size: 10px; gap: 3px; }
+      .scope-card .mini-tag { font-size: 9px; padding-inline: 3px; }
+      .scope-legend { gap: 3px; font-size: 8.5px; flex-wrap: wrap; flex-shrink: 1; }
+    }
+    @media (max-width: 989px) {
+      .telemetry-box { grid-template-columns: 1fr; padding: 3px; gap: 3px; }
+      .metrics-grid { grid-template-columns: repeat(4,minmax(0,1fr)); }
+    }
+    .topbar { gap: 10px; }
+    .brand, .transport { white-space: nowrap; }
+    .controller-picker { margin: 0 auto; min-width: 0; }
+    .controller-picker select { min-width: 0; width: 255px; }
+    .seg-btn { gap: 5px; }
+    .seg-btn .seg-code { flex-shrink: 0; }
+    .packaging-btn {
+      flex: 0 0 auto;
+      display: inline-flex;
+      justify-content: center;
+      align-items: center;
+      gap: 7px;
+      width: 118px;
+      height: 32px;
+      margin-left: 4px;
+      background: #ffd055;
+      border: 1px solid #ffe29a;
+      color: #302207;
+      box-shadow: 0 2px 0 #a66913;
+      border-radius: 6px;
+      font: 800 13px var(--sans);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .packaging-btn svg { width: 17px; height: 17px; }
+    .packaging-btn:hover { filter: brightness(1.08); }
+    .packaging-btn:active { transform: translateY(1px); box-shadow: none; }
+    .packaging-btn:focus-visible { outline: 2px solid white; outline-offset: 2px; }
+    .packaging-btn .ai-icon, .plain-terms .packaging-btn .unpack-icon { display: none; }
+    .plain-terms .packaging-btn .ai-icon { display: block; }
+    .plain-terms .packaging-btn {
+      background: #6c43d3;
+      border-color: #c5b3ff;
+      box-shadow: 0 2px 0 #48269e;
+      color: white;
+    }
+    .plain-terms .edition { color: #c1e5ff; border-color: #567491; background: #233951; }
+    @media (max-width: 1370px) { .brand-sub { display: none; } }
+    @media (max-width: 1279px) { #stageSubtitle { display: none; } }
+    @media (max-width: 1190px) {
+      .controller-picker > span { display: none; }
+      .topbar { gap: 5px; }
+      .packaging-btn { width: 106px; }
+    }
+    @media (max-width: 1080px) {
+      .controller-picker select { width: 208px; }
+      .transport { gap: 3px; }
+      .packaging-btn { width: 99px; font-size: 12px; gap: 4px; }
+    }
+    @media (max-width: 1080px) {
+      .instrument-card .card-hdr-left .mini-tag, .controller-picker > span { display: none; }
+      .topbar { padding: 0 8px; }
+      .t-btn { padding: 4px 5px; }
+    }
+    @media (max-width: 999px) {
+      .instrument-card .card-hdr-left { display: none; }
+      .stage-tools { flex-wrap: wrap; flex-shrink: 1; }
+      .instrument-card .card-hdr { height: auto; min-height: 29px; padding: 3px 6px; }
+      .topbar { flex-wrap: wrap; height: auto; min-height: 44px; padding: 6px; gap: 5px; }
+      .transport { flex-wrap: wrap; order: 4; width: 100%; justify-content: center; }
+      .controller-picker { flex: 1; justify-content: center; }
+      .packaging-btn { margin-left: auto; }
+      .flow-bar { display: none; }
+      body { display: flex; flex-direction: column; }
+      .workspace { flex: 1; min-height: 0; height: auto; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Top Instrument Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <span id="statusDot" class="status-dot"></span>
+      <span>自动驾驶避障试验台</span>
+      <span class="edition" id="edition" aria-live="polite">讽刺版</span>
+      <span class="brand-sub">REAL-TIME ONLINE SIL · RK4</span>
+    </div>
+
+    <label class="controller-picker">
+      <span>当前算法</span>
+      <select id="controllerSelect" aria-label="当前算法"></select>
+    </label>
+
+    <div class="transport">
+      <select class="t-btn" id="speedSelect" title="仿真倍速" style="padding:3px 6px;">
+        <option value="0.5">0.5× 慢放</option>
+        <option value="1" selected>1.0× 实时</option>
+        <option value="2">2.0× 加速</option>
+      </select>
+      <button class="t-btn primary" id="btnPlayPause">暂停</button>
+      <button class="t-btn" id="btnStep">单步 +20ms</button>
+      <button class="t-btn" id="btnReset">重置</button>
+      <button class="t-btn warn" id="btnKick" title="按住持续施力；单击施加短脉冲；也可直接在2D图中拖动/按住红色箭头">按住施力 (Space)</button>
+      <button class="t-btn" id="btnExport">导出 CSV</button>
+    </div>
+    <button type="button" class="packaging-btn" id="btnPackaging">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <g class="unpack-icon"><path d="m12 3 8 4-8 4-8-4zM4 7l-2 4 8 4 2-4 2 4 8-4-2-4M4 12v5l8 4 8-4v-5M12 12v9"/></g>
+        <g class="ai-icon"><path d="M10 4q1 8 8 9-7 1-8 9-1-8-8-9 7-1 8-9ZM19 2v6m-3-3h6"/></g>
+      </svg>
+      <span id="packagingAction">一键去包装</span>
+    </button>
+  </header>
+
+  <!-- 4-Layer Closed-Loop Architecture Indicator Strip -->
+  <div class="flow-bar">
+    <div class="flow-chain">
+      <span data-term class="layer-pill pill-plant">① PLANT 真实物理递推</span>
+      <span class="flow-arrow">→</span>
+      <span data-term class="layer-pill pill-sensor">② SENSOR 采样·感知延迟·噪声·零偏·比例误差</span>
+      <span class="flow-arrow">→</span>
+      <span data-term class="layer-pill pill-method">③ METHOD 前推变换与饱和结构</span>
+      <span class="flow-arrow">→</span>
+      <span data-term class="layer-pill pill-ctrl">④ CTRL/ACT 控制周期·延时·惯性·执行误差</span>
+      <span class="flow-arrow">↺</span>
+    </div>
+    <label class="obs-toggle">
+      <input type="checkbox" id="chkShowObs" checked />
+      <span data-term>在物理曲线上叠加显示传感器观测值 (Sensor)</span>
+    </label>
+  </div>
+
+  <div class="workspace">
+    <!-- Left 4-Layer Parameter Rack -->
+    <aside class="sidebar">
+      <!-- 0. Presets -->
+      <div class="rack-section sec-preset">
+        <div class="rack-title">
+          <span data-term>快捷测试工况</span>
+          <span class="mini-tag" style="background:#f1f5f9;color:#475569;border-color:#cbd5e1;">PRESETS</span>
+        </div>
+        <div class="preset-grid" id="presetGrid"></div>
+      </div>
+
+      <!-- 0.5 Dynamic Obstacle & Curved Road Scenario Panel -->
+      <div class="rack-section sec-obs" id="adObsRack">
+        <div class="rack-title">
+          <span data-term>任意道路曲率与障碍场景</span>
+          <span class="mini-tag" style="background:#ccfbf1;color:#0f766e;border-color:#99f6e4;">SCENARIO</span>
+        </div>
+        <div style="font-size:10px;color:#475569;margin-bottom:3px;font-weight:700;">道路参考线曲率几何 κ_road(s)</div>
+        <div class="obs-btn-row" id="roadTypeBar" style="grid-template-columns: repeat(4, 1fr); margin-bottom:6px;">
+          <button class="obs-btn primary" data-road="straight">直线 κ=0</button>
+          <button class="obs-btn" data-road="const_curve">恒定弯道</button>
+          <button class="obs-btn" data-road="s_curve">连续 S 弯</button>
+          <button class="obs-btn" data-road="right_angle">直角弯 90°</button>
+        </div>
+        <div class="switch-row">
+          <label class="switch-label">
+            <input type="checkbox" class="switch-input" id="chkAutoObs" checked />
+            <span class="switch-track"></span>
+            <span>自动随机投放障碍物</span>
+          </label>
+          <span class="switch-state on" id="autoObsBadge">ON</span>
+        </div>
+        <div class="switch-row">
+          <label class="yaw-picker">单击姿态
+            <select id="obsClickYawMode" aria-label="鼠标单击投放姿态" autocomplete="off">
+              <option value="random" selected>随机 ±20°</option>
+              <option value="fixed">固定 ψ</option>
+            </select>
+          </label>
+          <span id="lastClickYaw" class="yaw-result" aria-live="polite"></span>
+        </div>
+        <div class="rack-note" style="margin:0 0 4px 0;">
+          左键单击道路放障，右键删除。随机时每次单独抽取角度，固定模式和精确投放均使用下方 ψ。角度相对当地道路切线。
+        </div>
+        <div class="obs-form-grid">
+          <label class="obs-field">相对前距 Δs(m)<input id="obsInDs" type="number" step="2" min="8" max="65" value="28" /></label>
+          <label class="obs-field">横向偏移 l(m)<input id="obsInL" type="number" step="0.2" min="-1.1" max="3.6" value="0.0" /></label>
+          <label class="obs-field">固定角 ψ (°)<input id="obsInYaw" type="number" step="5" min="-75" max="75" value="10" /></label>
+          <label class="obs-field">长度 L(m)<input id="obsInLen" type="number" step="0.4" min="1.0" max="9.0" value="4.6" /></label>
+          <label class="obs-field">宽度 W(m)<input id="obsInWid" type="number" step="0.2" min="0.8" max="2.8" value="2.0" /></label>
+          <label class="obs-field">高速偏好净距(m)<input id="obsInMargin" type="number" step="0.1" min="0.2" max="1.4" value="0.65" /></label>
+        </div>
+        <div class="obs-btn-row" style="grid-template-columns: 1fr 1fr; margin-bottom:4px;">
+          <button class="obs-btn primary" id="btnAddCustomObs">+ 精确投放障碍</button>
+          <button class="obs-btn warn" id="btnAddSuddenObs" title="在车头前方 16m 突发近距障碍，检验横纵双循环急避">⚡ 突现急障</button>
+        </div>
+        <div class="obs-btn-row" style="grid-template-columns: 1.2fr 0.9fr 0.7fr;">
+          <button class="obs-btn warn" id="btnAddRoadblock" title="在前方同时封堵三车道（双直行+右转道），检验外层自动切 BRAKE 急刹停车">🚧 封堵三道</button>
+          <button class="obs-btn" id="btnAddRandObs">+ 随机障</button>
+          <button class="obs-btn" id="btnClearObs">清空</button>
+        </div>
+        <div class="obs-stat-bar">
+          <div class="obs-stat-cell">安全避让<b id="statAvoided" style="color:#0f766e;">0</b></div>
+          <div class="obs-stat-cell">发生碰撞<b id="statCollision" style="color:#b91c1c;">0</b></div>
+          <div class="obs-stat-cell">最小净距<b id="statMinDist">--</b></div>
+        </div>
+      </div>
+
+      <!-- 3. Method Layer (Control Law + Method Params + Live Saturation Monitor) -->
+      <div class="rack-section sec-method">
+        <div class="rack-title">
+          <span data-term>③ 方法层参数（属于前推方法）</span>
+          <span data-term class="mini-tag pill-method">METHOD</span>
+        </div>
+        <div data-term class="rack-note">切换算法保留当前车况。双车场景仅支持 IGO-SF。</div>
+        <div class="seg-group" id="ctrlGroup"></div>
+        <div id="igoModBox" class="mod-box" hidden>
+          <div class="mod-hdr">
+            <span data-term>中庸评价 V1</span>
+            <span class="mod-hdr-tags">
+              <span class="mod-scope">仅 Ego 普通均值</span>
+              <span id="igoModViewTag" class="mod-view-tag">实时</span>
+            </span>
+          </div>
+          <div class="mod-seg" id="igoModGroup" role="group" aria-label="IGO 中庸评价模式">
+            <button type="button" class="mod-btn" data-mode="0" title="关闭中庸评价，与原版完全一致">0 原版</button>
+            <button type="button" class="mod-btn" data-mode="1" title="仅检查并记录触发项，不干预分布更新">1 只观察</button>
+            <button type="button" class="mod-btn" data-mode="2" title="超出容差时，尝试固定一组参数或缩小步长，失败则回滚">2 严格</button>
+            <button type="button" class="mod-btn active" data-mode="3" title="允许适当减速，前提是交互损失明显降低，其他三项没有恶化">3 分层</button>
+          </div>
+          <div class="mod-stats">
+            <div class="mod-stat">累计检查<b id="igoModChecks">0</b></div>
+            <div class="mod-stat">触发 / 干预<b id="igoModInterv">0 / 0</b></div>
+            <div class="mod-stat"><span data-term>额外前推</span><b id="igoModExtra">0</b></div>
+          </div>
+          <div id="igoModDiag" class="mod-diag" title="最大退化比是各项损失增量与对应容差之比的最大值。超过 1 时，分层模式还会检查是否满足让步条件。">等待 Ego 普通 IGO 精算均值检查</div>
+          <div data-term class="mod-note">此处只检查自车普通 IGO 均值。动作注意力由下方单独控制。切换模式会从头运行并清除手动加障，选择预设恢复分层。</div>
+        </div>
+        <div id="igoFocusBox" class="mod-box" hidden>
+          <div class="mod-hdr">
+            <span data-term>动作注意力 V2</span>
+            <span class="mod-hdr-tags">
+              <span data-term class="mod-scope">仅 Ego · IGO-SF</span>
+              <span id="igoFocusViewTag" class="mod-view-tag">实时</span>
+            </span>
+          </div>
+          <div class="focus-seg" id="igoFocusGroup" role="group" aria-label="IGO 动作焦点模式">
+            <button type="button" class="focus-btn" data-focus="0" title="关闭局部修复和延后换道，保留上方中庸评价设置">0 关闭</button>
+            <button type="button" class="focus-btn" data-focus="1" title="只观察每帧主问题、焦点里程与上游节点归因，不干预搜索与换道">1 只观察</button>
+            <button type="button" class="focus-btn active" data-focus="2" title="启用局部定向子样本修复与实线后延后换道有界搜索，不放松任何硬约束">2 启用</button>
+          </div>
+          <div class="mod-stats">
+            <div class="mod-stat">尝试 / 改善<b id="igoFocusRepairs">0 / 0</b></div>
+            <div class="mod-stat"><span data-term>进入更新的轮数</span><b id="igoFocusAdopted">0</b></div>
+            <div class="mod-stat">延后换道 试算/选用<b id="igoFocusDelay">0 / 0</b></div>
+          </div>
+          <div id="igoFocusDiag" class="mod-diag" title="展示当前帧主问题、焦点里程、主要调整的上游 L/V 节点位置、候选修复及实线延后换道状态">等待 Ego IGO-SF 动作焦点诊断</div>
+          <div class="mod-note">仅调整自车。进入更新的样本仍须精算，未必执行。切换模式会重开场景并清除手动加障，重置保留当前模式，选预设恢复启用。</div>
+        </div>
+        <div id="igoWeaveBox" class="mod-box" hidden>
+          <div class="mod-hdr">
+            <span data-term>绕障动作迭代 V3</span>
+            <span class="mod-hdr-tags">
+              <span class="mod-scope">仅 Ego · WEAVE</span>
+              <span id="igoWeaveViewTag" class="mod-view-tag">实时</span>
+            </span>
+          </div>
+          <div class="focus-seg" id="igoWeaveGroup" role="group" aria-label="IGO 绕障动作迭代 V3 模式">
+            <button type="button" class="weave-btn" data-weave="0" title="关闭 WEAVE 局部动作迭代，保持 V2 原样">0 关闭</button>
+            <button type="button" class="weave-btn" data-weave="1" title="只观察每帧 WEAVE 首要障碍与压迫感诊断，不增加前推也不改动规划">1 只观察</button>
+            <button type="button" class="weave-btn active" data-weave="2" title="启用 WEAVE 局部逐段有符号收益试探，单次最多 12 条新增精算，保留全部硬约束">2 启用</button>
+          </div>
+          <div class="mod-stats">
+            <div class="mod-stat">试探精算 / 改善帧<b id="igoWeaveTries">0 / 0</b></div>
+            <div class="mod-stat">最终执行帧<b id="igoWeaveExecuted">0</b></div>
+            <div class="mod-stat">触发 / 回退<b id="igoWeaveTriggers">0 / 0</b></div>
+          </div>
+          <div id="igoWeaveDiag" class="mod-diag" title="展示 WEAVE 首要障碍及位置、原/改余量、尝试动作与有符号收益、停止原因以及最终是否执行">等待 Ego 连续绕障 (WEAVE) 诊断</div>
+          <div class="mod-note">仅调整自车连续绕障。G 表示单位调整带来的压力降幅，✓ 表示接受这一步。切档重开并清除手动障碍，重置保留档位，选预设恢复启用。</div>
+        </div>
+        <div id="igoRouteBox" class="mod-box" hidden>
+          <div class="mod-hdr">
+            <span data-term>导航连续换道 V4</span>
+            <span class="mod-hdr-tags">
+              <span class="mod-scope">仅 Ego · 导航</span>
+              <span id="igoRouteViewTag" class="mod-view-tag">实时</span>
+            </span>
+          </div>
+          <div class="focus-seg" id="igoRouteGroup" role="group" aria-label="导航连续换道 V4 模式">
+            <button type="button" class="route-btn" data-route="0" title="关闭导航连续换道扩展，保持 V3 原样">0 关闭</button>
+            <button type="button" class="route-btn" data-route="1" title="只观察每帧触发依据与剩余空间诊断，不增加精算也不改动规划">1 只观察</button>
+            <button type="button" class="route-btn active" data-route="2" title="启用左道→中道→右转道按需连续换道扩展，单次最多 8 条新增精算，保留全部硬约束">2 启用</button>
+          </div>
+          <div class="mod-stats">
+            <div class="mod-stat">新增精算 / 触发帧<b id="igoRouteTries">0 / 0</b></div>
+            <div class="mod-stat">可行 / 选用帧<b id="igoRouteAdopted">0 / 0</b></div>
+            <div class="mod-stat">延续 / 撤回帧<b id="igoRouteCont">0 / 0</b></div>
+          </div>
+          <div id="igoRouteDiag" class="mod-diag" title="展示当前帧触发依据、尝试/可行/选用状态、两次跨线时刻与清出位置以及实线前余量">等待 Ego 导航连续换道诊断</div>
+          <div class="mod-note">仅自车导航右转。每次规划最多新增 8 条精算，保留全部硬约束。切档重开并清除手动障碍，重置保留档位，选预设恢复启用。</div>
+        </div>
+        <div id="igoGuidanceBox" class="mod-box" hidden>
+          <div class="mod-hdr">
+            <span data-term>道路引导分解 V5</span>
+            <span class="mod-hdr-tags">
+              <span class="mod-scope">仅 Ego · 局部通道</span>
+              <span id="igoGuidanceViewTag" class="mod-view-tag">实时</span>
+            </span>
+          </div>
+          <div class="focus-seg" id="igoGuidanceGroup" role="group" aria-label="道路引导分解 V5 模式">
+            <button type="button" class="guidance-btn" data-guidance="0" title="关闭道路引导分解与局部占用，保持 V4 原样">0 关闭</button>
+            <button type="button" class="guidance-btn" data-guidance="1" title="只观察每帧五维证据(C/D/A)与通道分析，不新增精算也不改动规划">1 只观察</button>
+            <button type="button" class="guidance-btn active" data-guidance="2" title="启用五维道路引导分解与有条件局部通道规划，单次最多 12 条新增精算，保留全部硬约束">2 启用</button>
+          </div>
+          <div class="bay-perm-row">
+            <span>虚线区临时占用</span>
+            <div class="bay-seg" id="igoBayUseGroup" role="group" aria-label="仿真虚线区临时占用权限">
+              <button type="button" class="bay-btn active" data-bay="0" title="禁用借用右转虚线区，严格保持直行硬边界，受阻时仅认证沿原道安全等待">0 禁用</button>
+              <button type="button" class="bay-btn" data-bay="1" title="有条件允许：仅在双岔口合法虚线区内、车尾清出入口且实线前带余量退出时短时局部占用">1 有条件允许</button>
+            </div>
+          </div>
+          <div class="mod-stats">
+            <div class="mod-stat">新增精算 / 触发帧<b id="igoGuidanceTries">0 / 0</b></div>
+            <div class="mod-stat">借道 / 等待选用<b id="igoGuidanceAdopted">0 / 0</b></div>
+            <div class="mod-stat">引导可用 / 状态<b id="igoGuidanceChannel">--</b></div>
+          </div>
+          <div class="guide-signals" id="igoGuidanceSignals" hidden aria-label="道路引导的五项证据，数值范围为零到一"></div>
+          <div id="igoGuidanceDiag" class="mod-diag" title="展示触发依据、五维证据 C/D/A、前后通道、虚线区占用与退出余量、试算数量与真实执行分支">等待 Ego 道路引导分解诊断</div>
+          <div class="mod-note">仅用于离线仿真。切档或改权限会重开场景并清除手动障碍，请先选权限。重置保留设置。预设 0–31 默认禁用临时占用，预设 32 默认有条件允许。</div>
+        </div>
+        <details id="evalBox" hidden style="margin:6px 0 9px;font-size:11px;color:var(--ink-2)">
+          <summary data-term style="cursor:pointer;font-weight:600;color:var(--c-method)">逐项评价 · 最近 6 秒</summary>
+          <select id="evalSelect" aria-label="评价项" style="width:100%;margin:6px 0;font-size:12px"></select>
+          <div class="param-head"><label for="evalScale">本项响应时间倍率</label><span id="evalMultiplier"></span></div>
+          <input id="evalScale" type="range" min=".5" max="3" step=".1" value="1">
+          <div id="evalReadout" style="white-space:pre-line;line-height:1.7"></div>
+          <canvas id="evalChart" width="540" height="144" style="width:100%;height:72px"></canvas>
+          <div class="param-head"><span>灰线 · 即时值（归一化）</span><span style="color:#0f766e">绿线 · 注意力</span></div>
+        </details>
+        <div id="methodParams"></div>
+        <div style="border-top:1px solid #e5e7eb; margin:7px 0 6px 0; padding-top:6px;">
+          <div style="font-size:10.5px; font-weight:700; color:var(--c-method); margin-bottom:5px; display:flex; justify-content:space-between;">
+            <span data-term>方法层饱和通道实时状态</span><span style="font-family:var(--mono);font-weight:400;">SAT / LIN</span>
+          </div>
+          <div class="sat-list" id="satMonitor"></div>
+        </div>
+      </div>
+
+      <!-- 4. Control Output & Actuator Non-Ideality Layer -->
+      <div class="rack-section sec-ctrl">
+        <div class="rack-title">
+          <span data-term>④ 控制周期与执行器非理想参数</span>
+          <span data-term class="mini-tag pill-ctrl">CTRL / ACT</span>
+        </div>
+        <div class="rack-note">指令经控制周期 Tc、纯延时 τd、一阶惯性 τa 与执行误差后作用于真实对象</div>
+        <div id="ctrlParams"></div>
+      </div>
+
+      <!-- 2. Sensor / Perception Observation Error Layer -->
+      <div class="rack-section sec-sensor">
+        <div class="rack-title">
+          <span data-term>② 观测/感知层参数（延迟与测量误差）</span>
+          <span data-term class="mini-tag pill-sensor">SENSOR</span>
+        </div>
+        <div class="rack-note">真值经感知延迟 τs、采样周期 Ts、比例误差 δs、零偏与噪声后输出给控制器</div>
+        <div id="sensorParams"></div>
+      </div>
+
+      <!-- 1. Plant True Physical Parameters -->
+      <div class="rack-section sec-plant">
+        <div class="rack-title">
+          <span data-term>① 模拟真实参数（物理递推）</span>
+          <span data-term class="mini-tag pill-plant">PLANT TRUTH</span>
+        </div>
+        <div class="rack-note" id="plantNote">仅用于 RK4 真实物理模型递推；可与控制器名义值失配</div>
+        <div id="plantParams"></div>
+      </div>
+    </aside>
+
+    <!-- Right Instrumentation Workspace -->
+    <main class="main-area">
+      <div class="display-grid">
+        <!-- 2D Plant + Sensor Ghost Viewport & Telemetry -->
+        <div class="stage-col">
+          <div class="instrument-card">
+            <div class="card-hdr">
+              <div class="card-hdr-left">
+                <span data-term class="mini-tag pill-plant">PLANT</span>
+                <span data-term class="mini-tag pill-sensor">SENSOR 虚影</span>
+                <span id="stageTitle">2D 物理与观测对比视口</span>
+              </div>
+              <div class="stage-tools">
+                <label class="yaw-picker" title="仅用于鼠标单击投放。固定角可在左侧障碍面板中修改。">单击姿态
+                  <select id="obsClickYawModeHdr" aria-label="视口单击投放姿态" autocomplete="off"></select>
+                </label>
+                <label class="switch-label" id="hdrAutoObsWrap" style="gap:4px; font-size:10.5px; margin-right:4px;" title="开关：直行前方是否自动随机生成障碍物">
+                  <input type="checkbox" class="switch-input" id="chkAutoObsHdr" checked />
+                  <span class="switch-track"></span>
+                  <span>自动投放</span>
+                </label>
+                <button class="cam-btn" id="btnZoomOut" title="缩小视口">−</button>
+                <span class="cam-readout" id="camZoomReadout">100%</span>
+                <button class="cam-btn" id="btnZoomIn" title="放大视口">+</button>
+                <button class="cam-btn" id="btnCamReset" title="复位缩放与平移">复位视角</button>
+                <span style="font-family:var(--mono);font-size:10px;color:var(--muted);white-space:nowrap;margin-left:4px;" id="stageSubtitle">6D · AEB · sample</span>
+              </div>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="stageCanvas"></canvas>
+            </div>
+          </div>
+
+          <div class="telemetry-box">
+            <div class="scrubber-row">
+              <span id="liveBadge" style="background:#dcfce7;color:#15803d;border:1px solid #86efac;padding:0 5px;border-radius:2px;font-weight:700;">LIVE</span>
+              <input type="range" id="timeScrubber" min="0" max="1" value="0" title="拖动可暂停回看最近25秒历史" />
+              <span id="timeReadout" style="min-width:105px; text-align:right;">t = 0.00 s</span>
+            </div>
+            <div class="metrics-grid" id="metricsGrid"></div>
+          </div>
+        </div>
+
+        <!-- 2x2 Synchronized Oscilloscopes (Explicit Layer Attribution) -->
+        <div class="scope-grid">
+          <div class="scope-card">
+            <div class="card-hdr">
+              <div class="card-hdr-left">
+                <span class="mini-tag pill-plant" id="scBadge0">物理+观测</span>
+                <span id="scTitle0">CH1</span>
+              </div>
+              <div class="scope-legend" id="scLeg0"></div>
+            </div>
+            <div class="canvas-wrap"><canvas id="scope0"></canvas></div>
+          </div>
+          <div class="scope-card">
+            <div class="card-hdr">
+              <div class="card-hdr-left">
+                <span class="mini-tag pill-plant" id="scBadge1">物理+观测</span>
+                <span id="scTitle1">CH2</span>
+              </div>
+              <div class="scope-legend" id="scLeg1"></div>
+            </div>
+            <div class="canvas-wrap"><canvas id="scope1"></canvas></div>
+          </div>
+          <div class="scope-card">
+            <div class="card-hdr">
+              <div class="card-hdr-left">
+                <span class="mini-tag pill-method" id="scBadge2">观测/方法层</span>
+                <span id="scTitle2">CH3</span>
+              </div>
+              <div class="scope-legend" id="scLeg2"></div>
+            </div>
+            <div class="canvas-wrap"><canvas id="scope2"></canvas></div>
+          </div>
+          <div class="scope-card">
+            <div class="card-hdr">
+              <div class="card-hdr-left">
+                <span class="mini-tag pill-ctrl" id="scBadge3">控制输出层</span>
+                <span id="scTitle3">CH4</span>
+              </div>
+              <div class="scope-legend" id="scLeg3"></div>
+            </div>
+            <div class="canvas-wrap"><canvas id="scope3"></canvas></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bottom Status Bar -->
+      <div class="bottom-strip">
+        <div class="model-eq-bar" id="modelEqBar"></div>
+        <div id="hoverReadout">悬停任意示波器读取真值 / 观测值 / 方法层精确数值</div>
+      </div>
+    </main>
+  </div>
+
+<script src="/workbench_client.js"></script>
+</body>
+</html>
