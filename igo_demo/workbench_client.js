@@ -2150,8 +2150,9 @@
         if (d.key === 'psi_0') d = { ...d, step: 0.1 };
         if (d.key === 'l_0') d = { ...d, step: 0.01 };
       }
-      if (['igo_moderation', 'igo_focus', 'igo_weave_focus', 'igo_route_sequence', 'igo_guidance', 'igo_bay_use', 'igo_terminal_mode'].includes(d.key)) return;
+      if (['igo_moderation', 'igo_focus', 'igo_weave_focus', 'igo_route_sequence', 'igo_guidance', 'igo_bay_use', 'igo_terminal_mode', 'igo_horizon_mode'].includes(d.key)) return;
       if ((d.key === 'term_tail_sec' || d.key === 'term_beta') && (currentCtrl !== 'multi_sat_fwd' || getModeNum('igo_terminal_mode', 0, 3) < 2)) return;
+      if (d.key === 'term_plan_sec' && (currentCtrl !== 'multi_sat_fwd' || getModeNum('igo_horizon_mode', 0, 1) !== 1)) return;
       if (d.key.startsWith('eval_') && currentCtrl !== 'multi_sat_fwd') return;
       if (d.key.startsWith('nav_') && !isFollowScene()) return;
       if (d.key.startsWith('think_') && !independentMode()) return;
@@ -2205,6 +2206,12 @@
     if (!visible || !box) return;
     document.querySelectorAll('#igoTermGroup .mod-btn').forEach((btn) => {
       const selected = Number(btn.dataset.termMode) === mode;
+      btn.classList.toggle('active', selected);
+      btn.setAttribute('aria-pressed', String(selected));
+    });
+    const hMode = getModeNum('igo_horizon_mode', 0, 1);
+    document.querySelectorAll('#igoHorizonGroup .mod-btn').forEach((btn) => {
+      const selected = Number(btn.dataset.horizonMode) === hMode;
       btn.classList.toggle('active', selected);
       btn.setAttribute('aria-pressed', String(selected));
     });
@@ -2432,6 +2439,15 @@
       if (mode === getModeNum('igo_terminal_mode', 0, 3)) return;
       horizonTau = 0.0;
       await postApi('/api/param', { key: 'igo_terminal_mode', val: mode, reset: true }, true);
+      renderLayerGroup('methodParams', 'method');
+    });
+  });
+  document.querySelectorAll('#igoHorizonGroup .mod-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const hm = clampVal(Number(btn.dataset.horizonMode), 0, 1);
+      if (hm === getModeNum('igo_horizon_mode', 0, 1)) return;
+      horizonTau = 0.0;
+      await postApi('/api/param', { key: 'igo_horizon_mode', val: hm, reset: true }, true);
       renderLayerGroup('methodParams', 'method');
     });
   });

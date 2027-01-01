@@ -367,6 +367,40 @@ class TestRoute2TerminalEval(unittest.TestCase):
         self.assertIn("Route 2 Terminal Ablation Results", md)
         self.assertIn("Aggregated Summary by Terminal Mode", md)
 
+    def test_phase2_adaptive_nominal_lane_and_fixed_time_horizon(self) -> None:
+        from igo_demo.terminal_eval import _nominal_l_target
+        # Adaptive nominal target snaps to left lane (+2.45) when left is clear and center blocked
+        env_blk = {
+            "p": {"v_cruise": 10.0},
+            "obs": [{"s": 48.0, "l": 0.0, "len": 4.5, "wid": 2.0}],
+            "peer": None,
+        }
+        self.assertAlmostEqual(_nominal_l_target(env_blk, [40.0, 2.2, 10.0, 0.0, 0.0, 0.0]), 2.45)
+        # If left lane is also blocked ahead, falls back to 0.0
+        env_both = {
+            "p": {"v_cruise": 10.0},
+            "obs": [
+                {"s": 48.0, "l": 0.0, "len": 4.5, "wid": 2.0},
+                {"s": 50.0, "l": 2.4, "len": 4.5, "wid": 2.0},
+            ],
+            "peer": None,
+        }
+        self.assertAlmostEqual(_nominal_l_target(env_both, [40.0, 2.2, 10.0, 0.0, 0.0, 0.0]), 0.0)
+
+        # Fixed-time horizon mode (igo_horizon_mode=1, T_plan=3.5s) stops cleanly without HORIZON fail
+        eng = WorkbenchEngine(preset_index=2)
+        eng.set_param("igo_terminal_mode", 3)
+        eng.set_param("igo_horizon_mode", 1)
+        eng.set_param("term_plan_sec", 3.5)
+        eng.step_many(100)
+        lp = eng.ad_planner["lastPlan"]
+        self.assertIsNotNone(lp)
+        best = lp["best"]
+        self.assertTrue(best["valid"])
+        self.assertLessEqual(best["elapsed"], 3.7)
+        self.assertTrue(best["terminalDiag"]["brakeSafe"])
+        self.assertGreater(len(best["terminalDiag"]["terminalTail"]), 10)
+
 
 if __name__ == "__main__":
     unittest.main()

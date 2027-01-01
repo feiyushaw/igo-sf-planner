@@ -941,6 +941,21 @@ static void eval_lyap_c(const double xe[6], double l_nom, double v_road, double 
     out->lyap_vlat = v_lat; out->lyap_vlon = v_lon;
 }
 
+static double nominal_l_target_c(const double x_n[6], const ObsC *obs, int n_obs, const PeerC *peer) {
+    if (peer->peer_mode != 0 && peer->straight) return 0.0;
+    double s_n = x_n[0], l_n = x_n[1];
+    if (l_n > 1.25) {
+        int left_blocked = 0, center_blocked = 0;
+        for (int i = 0; i < n_obs; i++) {
+            double os = obs[i].s, ol = obs[i].l;
+            if (os >= s_n - 2.0 && os <= s_n + 22.0 && ol > 1.15) left_blocked = 1;
+            if (os >= s_n - 2.0 && os <= s_n + 26.0 && fabs(ol) < 1.35) center_blocked = 1;
+        }
+        if (!left_blocked && (center_blocked || l_n > 1.85)) return 2.45;
+    }
+    return 0.0;
+}
+
 static void eval_terminal_c(
     const double x_n[6], double w_n, const double b_n[2], double lf_n, double elapsed_n,
     double end_clear, const RolloutParamsC *rp, const RoadC *rd, const ObsC *obs, int n_obs,
@@ -951,7 +966,7 @@ static void eval_terminal_c(
 ) {
     int mode = rp->term_mode;
     int fast_m = rp->fast_mode;
-    double l_nom = 0.0;
+    double l_nom = nominal_l_target_c(x_n, obs, n_obs, peer);
     out->n_tail = 0;
     out->n_brake = 0;
     if (mode == 0) {
@@ -1021,9 +1036,12 @@ static void eval_terminal_c(
                 step_resp_bank_c(bank_b, peer, xb, elapsed_n + rp->act_delay, rp->k_veh);
             }
             double b_mc = 99.0, b_ay = 0.0;
-            double hard_chk = rp->hard + (fast_m ? 0.01 : 0.0);
-            double ay_chk = rp->ay_max * (fast_m ? 1.02 : 1.005);
+            double hard_chk = rp->hard + (fast_m ? 0.015 : 0.0);
+            double ay_soft_lim = rp->ay_max * (fast_m ? 1.02 : 1.005);
+            double ay_hard_lim = rp->ay_max * 1.08;
+            int finite_ok = 1;
             for (int it = 0; it < max_b_it; it++) {
+                if (!isfinite(xb[0] + xb[1] + xb[2] + xb[3] + xb[4] + xb[5])) { finite_ok = 0; break; }
                 if (!fast_m && out_brake_X && out->n_brake < max_brake) {
                     out_brake_X[out->n_brake * 3] = xb[0];
                     out_brake_X[out->n_brake * 3 + 1] = xb[1];
@@ -1036,7 +1054,7 @@ static void eval_terminal_c(
                 if (gb.mc < b_mc) b_mc = gb.mc;
                 double ay = xb[2] * xb[2] * fabs(xb[5]);
                 if (ay > b_ay) b_ay = ay;
-                if (xb[2] <= 0.05) break;
+                if (xb[2] <= 1e-3) break;
                 if (peer->peer_mode == 2) step_resp_bank_c(bank_b, peer, xb, elapsed_n + t_loc + dt_b + rp->act_delay, rp->k_veh);
                 double kr_b = road_k_c(rd, xb[0]);
                 double d_b = 1.0 - kr_b * xb[1]; if (d_b < 0.35) d_b = 0.35;
@@ -1053,12 +1071,26 @@ static void eval_terminal_c(
                 bb[0] = bn[0]; bb[1] = bn[1]; wb = u_b[1];
                 t_loc += dt_b;
             }
-            if (brake_mg <= hard_chk || b_mc <= hard_chk || b_ay > ay_chk) {
-                brake_safe = 0;
-                double g_pen = brake_mg <= hard_chk ? (hard_chk - brake_mg + 0.1) : 0.0;
-                double c_pen = b_mc <= hard_chk ? (hard_chk - b_mc + 0.1) : 0.0;
-                double a_pen = b_ay > ay_chk ? (b_ay - ay_chk) : 0.0;
-                b_brake = 250.0 + 600.0 * (g_pen * g_pen + c_pen * c_pen) + 40.0 * a_pen * a_pen;
+            int stopped_ok = finite_ok && (xb[2] <= 0.10);
+            int kappa_ok = finite_ok && (fabs(xb[5]) <= rp->k_lim + 1e-5);
+            brake_safe = (finite_ok && stopped_ok && kappa_ok && brake_mg > hard_chk && b_mc > hard_chk && b_ay <= ay_hard_lim) ? 1 : 0;
+            if (!finite_ok) {
+                b_brake = 5000.0;
+            } else if (brake_safe) {
+                double g_s = (hard_chk + 0.20) - brake_mg; if (g_s < 0.0) g_s = 0.0;
+                double c_s = (hard_chk + 0.16) - b_mc; if (c_s < 0.0) c_s = 0.0;
+                double a_s = b_ay - ay_soft_lim; if (a_s < 0.0) a_s = 0.0;
+                b_brake = 18.0 * g_s * g_s + 20.0 * c_s * c_s + 6.0 * a_s * a_s;
+            } else {
+                double g_v = hard_chk - brake_mg; if (g_v < 0.0) g_v = 0.0;
+                double c_v = hard_chk - b_mc; if (c_v < 0.0) c_v = 0.0;
+                double a_v = b_ay - ay_hard_lim; if (a_v < 0.0) a_v = 0.0;
+                double v_v = (!stopped_ok && xb[2] > 0.10) ? (xb[2] - 0.10) : 0.0;
+                b_brake = 450.0;
+                if (g_v > 0.0) b_brake += 1800.0 * (g_v + 0.08) * (g_v + 0.08);
+                if (c_v > 0.0) b_brake += 1800.0 * (c_v + 0.08) * (c_v + 0.08);
+                if (a_v > 0.0) b_brake += 120.0 * a_v * a_v;
+                if (v_v > 0.0) b_brake += 80.0 * v_v * v_v;
             }
         }
     }

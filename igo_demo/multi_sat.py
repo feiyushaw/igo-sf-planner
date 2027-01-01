@@ -757,6 +757,8 @@ class MultiSatSolver:
                 fail = {"reason": reason, "s": s, "t": elapsed, "l": l, "v": v, "e": e, "k": k, "mg": geo["mg"], "mc": geo["mc"], "ay": ay, "obsL": geo["obsL"], "obsS": geo["obsS"], "curbSide": 1 if geo["mr"] <= geo["ml"] else -1}
             if not brake and (s >= end or (not fast_mode and reason)):
                 break
+            if not brake and int(round(float(p.get("igo_horizon_mode", 0)))) == 1 and float(p.get("term_plan_sec", 3.5)) > 0.5 and elapsed >= float(p.get("term_plan_sec", 3.5)):
+                break
             if brake and v <= 0.0:
                 break
 
@@ -837,7 +839,8 @@ class MultiSatSolver:
             reason = "STOP"
         if not brake and env.get("certifiedStop") and not waiting and not reason:
             reason = "STOP"
-        if not brake and not waiting and X[-1][0] < end and not reason:
+        reached_time = (not brake) and int(round(float(p.get("igo_horizon_mode", 0)))) == 1 and float(p.get("term_plan_sec", 3.5)) > 0.5 and elapsed >= float(p.get("term_plan_sec", 3.5))
+        if not brake and not waiting and not reached_time and X[-1][0] < end and not reason:
             reason = "HORIZON"
         if not fail and reason:
             xe = X[-1]

@@ -66,14 +66,39 @@ def get_terminal_mode(p: Optional[Dict[str, Any]]) -> int:
     return val
 
 
-def _nominal_l_target(env: Dict[str, Any]) -> float:
-    """Frozen nominal lateral target for terminal evaluation."""
+def _nominal_l_target(env: Dict[str, Any], x_n: Optional[Sequence[float]] = None) -> float:
+    """Adaptive nominal lateral target for terminal evaluation.
+
+    - Respects explicit navigation pass overrides (`right` -> -2.45, `left` -> +2.45).
+    - When `x_n` is provided on an unconstrained multi-lane road (not straight-locked
+      peer following), snaps to the left straight lane (+2.45) if the vehicle is already
+      well into the left lane and the left lane ahead is clear while either the center
+      lane is obstructed ahead or `l_n > 1.85` (avoiding premature forced return).
+    """
     pass_mode = env.get("pass")
     p = env.get("p") or {}
     if pass_mode == "right" and p.get("turnAt"):
         return -2.45
     if pass_mode == "left":
         return 2.45
+    if x_n is not None:
+        peer = env.get("peer")
+        if not (peer and peer.get("straight")):
+            s_n = float(x_n[0])
+            l_n = float(x_n[1])
+            if l_n > 1.25:
+                obs_list = env.get("obs") or []
+                left_blocked = False
+                center_blocked = False
+                for o in obs_list:
+                    os_ = float(o["s"])
+                    ol_ = float(o["l"])
+                    if s_n - 2.0 <= os_ <= s_n + 22.0 and ol_ > 1.15:
+                        left_blocked = True
+                    if s_n - 2.0 <= os_ <= s_n + 26.0 and abs(ol_) < 1.35:
+                        center_blocked = True
+                if not left_blocked and (center_blocked or l_n > 1.85):
+                    return 2.45
     return 0.0
 
 
@@ -353,26 +378,35 @@ def run_braking_invariant_gate(
 
     stopped_ok = finite_ok and (x[2] <= 0.10)
     hard_chk = (hard + 0.015) if fast_mode else hard
-    ay_chk = ay_max * (1.02 if fast_mode else 1.005)
+    ay_soft_lim = ay_max * (1.02 if fast_mode else 1.005)
+    ay_hard_lim = ay_max * 1.08
     kappa_ok = finite_ok and (abs(x[5]) <= k_lim + 1e-5)
 
+    # Tier A (Hard safety violation): collision, curb breach, severe lateral overload,
+    # curvature limit breach, or failed stop -> brake_safe = False + strong barrier.
+    # Tier B (Soft comfort/margin shaping): collision-free & stopped safely, so
+    # brake_safe = True, with mild smooth quadratic shaping on marginal clearance or
+    # slight emergency-braking a_y excursion (recovers S-curve speed without losing safety).
     brake_safe = bool(
         finite_ok
         and stopped_ok
         and kappa_ok
         and (min_gap > hard_chk)
         and (min_curb > hard_chk)
-        and (peak_ay <= ay_chk)
+        and (peak_ay <= ay_hard_lim)
     )
 
-    if brake_safe:
-        b_brake = 0.0
-    elif not finite_ok:
+    if not finite_ok:
         b_brake = 5000.0
+    elif brake_safe:
+        gap_soft = max(0.0, (hard_chk + 0.20) - min_gap)
+        curb_soft = max(0.0, (hard_chk + 0.16) - min_curb)
+        ay_soft = max(0.0, peak_ay - ay_soft_lim)
+        b_brake = 18.0 * (gap_soft * gap_soft) + 20.0 * (curb_soft * curb_soft) + 6.0 * (ay_soft * ay_soft)
     else:
         gap_viol = max(0.0, hard_chk - min_gap)
         curb_viol = max(0.0, hard_chk - min_curb)
-        ay_viol = max(0.0, peak_ay - ay_chk)
+        ay_viol = max(0.0, peak_ay - ay_hard_lim)
         vel_viol = max(0.0, x[2] - 0.10) if not stopped_ok else 0.0
         b_brake = 450.0
         if gap_viol > 0.0:
@@ -421,7 +455,7 @@ def run_nominal_terminal_rollout(
     beta = max(0.0, float(p.get("term_beta", 0.10)))
     dt = 0.10 if fast_mode else 0.05
 
-    l_nom = _nominal_l_target(env)
+    l_nom = _nominal_l_target(env, x_n)
     s_tail_end = s_n + max(35.0, (v_cruise + 4.0) * t_tail + 20.0)
     _ensure_road_coverage(solver, p, s_tail_end + 10.0)
 
@@ -607,7 +641,7 @@ def evaluate_terminal(
     """Dispatch terminal evaluation across modes 0, 1, 2, 3 and return a JSON-safe summary."""
     mode_i = int(clamp(mode, 0, 3))
     p = env["p"]
-    l_nom = _nominal_l_target(env)
+    l_nom = _nominal_l_target(env, x_n)
 
     if mode_i == 0:
         l_end = float(x_n[1])

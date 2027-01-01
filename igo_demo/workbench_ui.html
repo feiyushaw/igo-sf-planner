@@ -1269,6 +1269,10 @@
             <button type="button" class="mod-btn" data-term-mode="2" title="Layer 2 冻结标称前推 + Layer 3 前推坐标残余 Lyapunov">2 前推+Lyap</button>
             <button type="button" class="mod-btn" data-term-mode="3" title="完整三层：Layer 1 刹车不变性门控 + Layer 2 标称前推 + Layer 3 残余 Lyapunov">3 完整三层</button>
           </div>
+          <div class="mod-seg" id="igoHorizonGroup" role="group" aria-label="规划时域对齐" style="margin-top:4px;">
+            <button type="button" class="mod-btn active" data-horizon-mode="0" title="原版按视距空间域规划 + 终端尾段">空间域+尾段</button>
+            <button type="button" class="mod-btn" data-horizon-mode="1" title="固定主规划时长 T_plan(3.5s) + 尾段 T_tail(2.0s)，速度无关">定长时域+尾段</button>
+          </div>
           <div class="mod-stats">
             <div class="mod-stat">终端代价 / 尾段<b id="igoTermCost">--</b></div>
             <div class="mod-stat">残余 Lyap V_res<b id="igoTermLyap">--</b></div>
