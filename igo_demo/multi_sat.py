@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .evaluation import EvaluationTracker
 from .fast_accel import can_use_native_rollout, run_native_batch_rollout, run_native_rollout
+from .metal_accel import can_use_metal_batch, run_metal_batch_rollout
 from .terminal_eval import evaluate_terminal, get_terminal_mode
 from .geometry import body_bounds_at, exact_obb_sat_gap_world, prep_world_obs, vehicle_box
 from .igo_v2_v5 import (
@@ -611,7 +612,7 @@ class MultiSatSolver:
                     limit -= max(0.0, limit - flw) * (1.0 - smooth_range(abs(l - o["l"]), 0.45, 1.85))
                 to_bend = p["turnAt"] - s
                 limit = min(limit, math.sqrt(25.0 + 4.0 * max(0.0, to_bend - 2.0)) + (p["v_cruise"] - 5.0) * smooth_range(-to_bend, TURN_ARC - 10.0, TURN_ARC + 5.0))
-            elif env.get("pass") == "left" and not pol.get("gates"):
+            elif env.get("pass") == "left" and not pol.get("gates") and env.get("entrySpeed") is not None:
                 z = smooth_range(l, 1.65, 2.35) * smooth_range(0.20 - abs(e), 0.0, 0.16)
                 cap_l = env["entrySpeed"] + (env["laneSpeed"] - env["entrySpeed"]) * z
                 if pol.get("exitCorridors"):
@@ -1756,6 +1757,17 @@ class MultiSatSolver:
         def eval_fast_batch(entries: List[Dict[str, Any]]) -> None:
             if not entries:
                 return
+            use_gpu = int(round(float(p.get("igo_compute_backend", 0)))) == 1
+            if use_gpu and len(entries) >= 8 and can_use_metal_batch(env_base):
+                pols = [self.make_policy(k0, e["lA"], e["vA"], e["cA"], rg, p["v_cruise"]) for e in entries]
+                tm = get_terminal_mode(p) if self.is_ego_solver else 0
+                try:
+                    batch_res = run_metal_batch_rollout(self, initial, env_base, pols, tm, risk)
+                    for e, res in zip(entries, batch_res):
+                        e["res"] = res
+                    return
+                except Exception:
+                    pass
             if len(entries) >= 2 and can_use_native_rollout(env_base, True):
                 pols = [self.make_policy(k0, e["lA"], e["vA"], e["cA"], rg, p["v_cruise"]) for e in entries]
                 tm = get_terminal_mode(p) if self.is_ego_solver else 0
@@ -1954,7 +1966,8 @@ class MultiSatSolver:
                     va = [v0p] * M
                     pending.append({"lA": la, "vA": va, "cA": ca})
 
-            n_pairs_u = (2 if comfortable else 4) if (peer and peer.get("slow")) else (2 if refine_noise else (4 if comfortable else (6 if holding_stop else N_PAIRS)))
+            cfg_pairs = max(N_PAIRS, int(round(float(p.get("igo_batch_samples", 18)) / 2.0)))
+            n_pairs_u = (2 if comfortable else 4) if (peer and peer.get("slow")) else (2 if refine_noise else (4 if comfortable else (6 if holding_stop else cfg_pairs)))
             off_z = self.planTick * n_pairs_u if refine_noise else 0
             mid_k = M // 2
             for mi in range(n_pairs_u):

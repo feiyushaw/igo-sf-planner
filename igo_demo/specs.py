@@ -99,6 +99,8 @@ PARAMS_DEF: List[Dict[str, Any]] = [
     {"layer": "method", "key": "igo_bay_use", "label": "虚线区临时占用", "code": "0禁用/1有条件允许", "min": 0, "max": 1, "step": 1, "val": 0},
     {"layer": "method", "key": "igo_terminal_mode", "label": "终端前推与代价模式", "code": "0原版/1Qf/2前推/3三层", "min": 0, "max": 3, "step": 1, "val": 0},
     {"layer": "method", "key": "igo_horizon_mode", "label": "规划时域对齐模式", "code": "0空间域/1定长时域", "min": 0, "max": 1, "step": 1, "val": 0},
+    {"layer": "method", "key": "igo_compute_backend", "label": "批前推算力引擎", "code": "0 CPU-C / 1 Metal-GPU", "min": 0, "max": 1, "step": 1, "val": 0},
+    {"layer": "method", "key": "igo_batch_samples", "label": "IGO 每轮采样总数", "code": "N 采样", "min": 18, "max": 512, "step": 2, "val": 18},
     {"layer": "method", "key": "term_plan_sec", "label": "定长主规划时长", "code": "T_plan s", "min": 2.0, "max": 6.0, "step": 0.25, "val": 3.5},
     {"layer": "method", "key": "term_tail_sec", "label": "终端标称前推时长", "code": "T_tail s", "min": 0.5, "max": 4.0, "step": 0.25, "val": 2.0},
     {"layer": "method", "key": "term_beta", "label": "终端尾段折扣率", "code": "β_tail", "min": 0.0, "max": 0.40, "step": 0.02, "val": 0.10},

@@ -1023,6 +1023,17 @@
       </select>
     </label>
 
+    <label class="controller-picker" title="切换批前推算力引擎与每轮采样数 N（CPU-C 12核 GCD / Apple Metal GPU）">
+      <span>算力</span>
+      <select id="computeBackendSelect" aria-label="算力引擎" style="max-width:112px;">
+        <option value="0:18" selected>CPU-C · 18</option>
+        <option value="0:64">CPU-C · 64</option>
+        <option value="1:64">Metal · 64</option>
+        <option value="1:256">Metal · 256</option>
+        <option value="1:512">Metal · 512</option>
+      </select>
+    </label>
+
     <div class="transport">
       <select class="t-btn" id="speedSelect" title="仿真倍速" style="padding:3px 6px;">
         <option value="0.5">0.5× 慢放</option>

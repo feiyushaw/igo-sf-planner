@@ -12,7 +12,7 @@ class TestWorkbenchParity(unittest.TestCase):
     def test_metadata_counts(self) -> None:
         self.assertEqual(len(CONTROLLERS), 4)
         self.assertEqual(len(ALL_PRESETS), 35)
-        self.assertEqual(len(PARAMS_DEF), 72)
+        self.assertEqual(len(PARAMS_DEF), 74)
 
     def test_all_four_controllers(self) -> None:
         for ctrl in ("multi_sat_fwd", "ilqr_satfwd", "ilqr_hardclip", "satfwd_cbf"):
@@ -116,7 +116,7 @@ class TestWorkbenchParity(unittest.TestCase):
         init_data = json.loads(get_raw("/api/init").decode("utf-8"))
         self.assertEqual(len(init_data["presets"]), 35)
         self.assertEqual(len(init_data["controllers"]), 4)
-        self.assertEqual(len(init_data["paramsDef"]), 72)
+        self.assertEqual(len(init_data["paramsDef"]), 74)
         seq0 = init_data["recs"][-1]["seq"]
         self.assertIn("snapshot", init_data["recs"][-1])
 

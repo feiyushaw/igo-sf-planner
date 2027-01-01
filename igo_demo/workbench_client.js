@@ -2176,6 +2176,7 @@
 
   const presetSelect = document.getElementById('presetSelect');
   const termModeSelect = document.getElementById('termModeSelect');
+  const computeBackendSelect = document.getElementById('computeBackendSelect');
   const btnSwitchOriginal = document.getElementById('btnSwitchOriginal');
 
   async function loadPresetByIndex(idx) {
@@ -2222,6 +2223,13 @@
       horizonTau = 0.0;
       await postApi('/api/param', { key: 'igo_terminal_mode', val: mode, reset: true }, true);
       renderLayerGroup('methodParams', 'method');
+    });
+  }
+  if (computeBackendSelect) {
+    computeBackendSelect.addEventListener('change', async () => {
+      const [bk, ns] = String(computeBackendSelect.value).split(':').map(Number);
+      await postApi('/api/param', { key: 'igo_compute_backend', val: clampVal(bk || 0, 0, 1), reset: false }, true);
+      await postApi('/api/param', { key: 'igo_batch_samples', val: clampVal(ns || 18, 18, 512), reset: false }, true);
     });
   }
 
@@ -2309,7 +2317,7 @@
         if (d.key === 'psi_0') d = { ...d, step: 0.1 };
         if (d.key === 'l_0') d = { ...d, step: 0.01 };
       }
-      if (['igo_moderation', 'igo_focus', 'igo_weave_focus', 'igo_route_sequence', 'igo_guidance', 'igo_bay_use', 'igo_terminal_mode', 'igo_horizon_mode'].includes(d.key)) return;
+      if (['igo_moderation', 'igo_focus', 'igo_weave_focus', 'igo_route_sequence', 'igo_guidance', 'igo_bay_use', 'igo_terminal_mode', 'igo_horizon_mode', 'igo_compute_backend', 'igo_batch_samples'].includes(d.key)) return;
       if ((d.key === 'term_tail_sec' || d.key === 'term_beta') && (currentCtrl !== 'multi_sat_fwd' || getModeNum('igo_terminal_mode', 0, 3) < 2)) return;
       if (d.key === 'term_plan_sec' && (currentCtrl !== 'multi_sat_fwd' || getModeNum('igo_horizon_mode', 0, 1) !== 1)) return;
       if (d.key.startsWith('eval_') && currentCtrl !== 'multi_sat_fwd') return;
