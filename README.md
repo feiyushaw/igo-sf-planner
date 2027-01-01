@@ -1,0 +1,128 @@
+# IGO-SF Planner
+
+**Saturation-Forwarding Information-Geometric Optimization (IGO-SF) Motion Planner & Interactive Autonomous Driving Workbench**
+
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-0891b2?style=flat-square)](https://feiyushaw.github.io/igo-sf-planner/)
+[![Zero Dependencies](https://img.shields.io/badge/Python-3.9%2B%20stdlib%20only-2563eb?style=flat-square)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-059669?style=flat-square)](LICENSE)
+
+> **Interactive Browser Demo (60 FPS, zero install):**
+> 👉 **[https://feiyushaw.github.io/igo-sf-planner/](https://feiyushaw.github.io/igo-sf-planner/)**
+> Click on the road to drop rotated obstacles, hold `Space` to apply continuous lateral/longitudinal disturbances, drag the dual-axis `t × τ` replay scrubber, and toggle between single-peak IGO, Joint `(l, v)` Soft-EM GMM-IGO, Belief-Space Coupled Stackelberg Game, Spatial 6D iLQR, and Reactive CBF across 37 presets.
+
+---
+
+## Core Technical Highlights
+
+1. **Nested Saturation-Forwarding Control + IGO Trajectory Optimization (`igo_sf/multi_sat.py`)**
+   - Grounded in Sepulchre, Janković & Kokotović, *Constructive Nonlinear Control* (Chapter 6 forwarding coordinates $y_1, y_2, y_3$ with smooth $C^2$ nested saturations).
+   - Jointly optimizes spatial knots $(l_{1:M}, v_{1:M})$ and controller timing/saturation parameters $c_{1:9}$ on the statistical manifold via antithetic IGO natural-gradient updates.
+   - Includes 3 baseline solvers for head-to-head comparison: **Spatial 6D Dual-Loop iLQR** (`ilqr_satfwd`, `ilqr_hardclip`) and **Reactive Saturation-Forwarding CBF** (`satfwd_cbf`).
+
+2. **Zero-Magic-Number 3-Layer Terminal Evaluation (`igo_sf/terminal_eval.py`)**
+   - **Layer 1 (Lexicographic Braking-Invariant Safety Gate)**: Evaluates emergency-stop reachability ($x_N \in \mathcal{X}_{\text{safe}}$) as a pure lexicographic constraint `(valid, brakeSafe, brakeViolation, score)`—zero hand-tuned exterior penalty weights.
+   - **Layer 2 (Frozen Nominal Rollout $J_{\text{tail}}$)**: Rolls out a fixed stabilizing saturation-forwarding law $\pi_{\text{nom}}$ for $T_{\text{tail}} = 2.0\text{ s}$ reusing the exact main-horizon stage cost $\ell(x, u)$ (Rollout-based MPC).
+   - **Layer 3 (Analytical Continuous Lyapunov Residual $V_{\text{res}}$)**: Solves the closed-form continuous Lyapunov equations $A_{\text{cl}}(v)^T P(v) + P(v) A_{\text{cl}}(v) = -Q_{\text{stage}}(v)$ (residual $< 10^{-12}$) for both 3D lateral and 2D longitudinal closed-loop nominal dynamics, wrapped in a single-parameter bounded-gradient log envelope:
+     $$V_{\text{res}}(\tilde{x}) = c_{\text{sat}} \ln\!\left(1 + \frac{\tilde{x}^T P(v)\tilde{x}}{c_{\text{sat}}}\right)$$
+
+3. **True Joint $(l, v)$ Soft-EM Multi-Modal GMM-IGO (`igo_sf/gmm_igo.py`)**
+   - Maintains $K = 3$ persistent Gaussian components with **no hard-coded geometric lane splits**.
+   - E-step soft posterior responsibilities $r_{ik} \propto \pi_k\,\mathcal{N}((l_i, v_i) \mid \mu^{(k)}, \Sigma^{(k)})$ enable both lateral homotopy separation (left vs. right bypass) and **same-lane longitudinal bimodal emergence** (assert/beat vs. yield/follow).
+   - Includes normalized $(l, v)$ mode-collapse repulsion and scale-free `4%` relative mode hysteresis.
+
+4. **Belief-Space Risk-Sensitive Multi-Agent Coupled Stackelberg Game (`igo_sf/coupled_game.py`)**
+   - Online per-vehicle 3-intent Bayesian posterior tracker (`yield` $p=0.85$, `neutral` $p=0.45$, `assert` $p=0.05$) projected onto dual rollout branches with weights $w_Y = P(\text{yield}) + 0.5 P(\text{neutral})$ and $w_A = P(\text{assert}) + 0.5 P(\text{neutral})$.
+   - Eliminates the Certainty-Equivalence "average politeness trap" by rolling out both Yield and Assertive branches synchronously inside Ego's rollout with smooth $C^1$ logistic gap-claim coupling, inter-agent convoy IDM spacing, chance-constrained hard OBB clearance ($w_A \ge 0.15$), and CVaR assertive tail risk.
+
+5. **Interactive Trajectory Publishing & Dual-Axis `t × τ` Replay (`igo_sf/interactive_pub.py`)**
+   - Publishes per-agent belief-space dual modal paths (`[Yield, Assert]`), expected trajectories, amber conflict windows, and closed-loop prediction residuals, alongside an interactive **ST Space-Time Diagram** and immutable per-frame snapshots.
+
+6. **Native C (12-Core GCD) & Apple Silicon Metal GPU Acceleration**
+   - **Zero third-party Python dependencies** (`stdlib` only).
+   - `_fast_rollout.c`: Bit-exact (`< 1e-8` vs Python) IEEE-754 double C rollout engine with macOS Grand Central Dispatch multi-core batching.
+   - `_metal_rollout.m`: Native Apple Silicon Metal GPU kernel compiling at runtime via `Metal.framework` + Unified Memory (`MTLResourceStorageModeShared`), supporting large-batch parallel rollouts (`2.9×–3.7×` faster than 12-core CPU-C at $N \ge 256$).
+
+---
+
+## Quick Start
+
+### 1. Launch Interactive Web Workbench (Python + Native C / Metal GPU Backend)
+```bash
+# Default preset #0 on http://127.0.0.1:8765
+python3 run.py --serve
+
+# Or via module entrypoint on Preset #36 (Multi-Car Belief-Space Coupled Game)
+python3 -m igo_sf --serve --preset 36
+```
+
+### 2. Headless CLI Simulation & Preset Inspection
+```bash
+# List all 37 presets and 4 controllers
+python3 -m igo_sf --list
+
+# Run headless simulation with Mode 3 (3-layer terminal) and print KPIs
+python3 run.py --preset 2 --terminal-mode 3 --duration 4.0
+```
+
+### 3. Run Unit Tests & Benchmarks
+```bash
+# Full 48-test suite (zero pip packages required)
+python3 -m unittest discover -s tests -v
+
+# 4-way ablation (GMM-IGO x Belief-Space Coupled Game across 5 presets)
+python3 benchmarks/bench_gmm_game_ablation.py
+
+# 11-preset x 3-mode parallel golden regression gate
+python3 benchmarks/run_golden_suite.py
+
+# CPU-C (GCD) vs Apple Silicon Metal GPU throughput benchmark (macOS)
+python3 benchmarks/bench_cpu_vs_metal.py
+```
+
+---
+
+## Verified Benchmark Results
+
+### 4-Way Synergy Ablation (`benchmarks/bench_gmm_game_ablation.py`, Mode 2 Terminal, 3.5 s, 20/20 Zero Collisions)
+
+| Preset | Configuration | Collisions | Avg Speed (m/s) | Steer TV | Mode Switches | Solve (ms/replan) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `#35` Symmetric Frontal | Single-Peak IGO | 0 | 7.65 | 0.1995 | — | 90.5 |
+| `#35` Symmetric Frontal | **Joint Soft-EM GMM-IGO** | **0** | **9.76 (+27.6%)** | **0.1499 (-24.9%)** | **3** | 154.8 |
+| `#34` Multi-Car Cut-In | Single-Peak + Open-Loop | 0 | 9.57 | 0.0576 | — | 17.5 |
+| `#34` Multi-Car Cut-In | **GMM + Belief-Space Game** | **0** | **10.24** | 0.0879 | **3** (vs 6) | 20.9 |
+| `#36` Multi-Car Game | Single-Peak + Coupled Game | 0 | 10.43 | 0.1397 | — | 16.4 |
+| `#36` Multi-Car Game | **GMM + Belief-Space Game** | **0** | 9.56 | **0.0632 (-54.8%)** | **0** | **18.8** |
+
+### Terminal Cost Mode Ablation (`benchmarks/run_ablation.py`, Zero-Magic-Number Refactor, 5 Presets)
+- **Mode 3 (Lexicographic Layer-1 + Nominal Tail + Closed-Form Lyapunov $P(v)$)**: `0` total collisions, `100.0%` terminal brake safety across all presets, `0.366 m` worst curb clearance, `9.09 m/s` mean speed (vs `8.41 m/s` on baseline Mode 0; S-curve `#2` reaches `10.03 m/s`).
+
+---
+
+## Repository Structure
+
+```text
+igo-sf-planner/
+├── run.py                          # CLI entrypoint (--serve / --list / headless KPIs)
+├── igo_sf/                         # Core Python package (stdlib-only)
+│   ├── __main__.py                 # Enables `python3 -m igo_sf`
+│   ├── multi_sat.py                # IGO-SF main planner & lane/pair orchestration
+│   ├── gmm_igo.py                  # Joint (l, v) Soft-EM 3-component GMM-IGO
+│   ├── coupled_game.py             # Belief-Space dual-branch Stackelberg game & Bayesian tracker
+│   ├── terminal_eval.py            # 3-layer terminal evaluation & closed-form Lyapunov P(v)
+│   ├── interactive_pub.py          # Interactive agent dual-branch publisher & frozen snapshots
+│   ├── ilqr_spatial.py             # Spatial 6D dual-loop iLQR baseline
+│   ├── reactive_cbf.py             # Saturation-forwarding reactive CBF baseline
+│   ├── igo_v2_v5.py / v1_v5_stats.py  # Focus repair, weave, route-seq & bay guidance modules
+│   ├── pair.py / plant.py / road.py / geometry.py / perception.py / evaluation.py / specs.py
+│   ├── _fast_rollout.c / fast_accel.py    # Native C double-precision RK2/RK4 + GCD batch engine
+│   ├── _metal_rollout.m / metal_accel.py  # Native Apple Silicon Metal GPU batch engine
+│   └── workbench.py / workbench_server.py / workbench_ui.html / workbench_client.js
+├── tests/                          # 7 test suites (48 tests covering Python, C & Metal GPU parity)
+├── benchmarks/                     # Ablation, golden regression & CPU-vs-Metal benchmarks
+├── docs/optimization_design.md     # Architecture & mathematical design notes
+├── scripts/build_standalone_html.py # Standalone GitHub Pages HTML builder
+└── .github/workflows/ci.yml        # GitHub Actions CI (Ubuntu + macOS)
+```
+
+> **Branch layout**: `main` tracks clean source code only (no large compiled HTML binaries); the live browser demo is hosted on the orphan `gh-pages` branch.

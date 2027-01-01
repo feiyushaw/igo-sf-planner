@@ -2,9 +2,9 @@
 
 import unittest
 
-from igo_demo import fast_accel, metal_accel
-from igo_demo.multi_sat import risk
-from igo_demo.workbench import WorkbenchEngine
+from igo_sf import fast_accel, metal_accel
+from igo_sf.multi_sat import risk
+from igo_sf.workbench import WorkbenchEngine
 
 
 class TestMetalGpuBackend(unittest.TestCase):

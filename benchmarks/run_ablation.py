@@ -23,10 +23,10 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from igo_demo.geometry import eval_curb_margin4, exact_obb_sat_gap_world, prep_world_obs, state_box
-from igo_demo.specs import ALL_PRESETS
-from igo_demo.terminal_eval import TERMINAL_MODES, run_braking_invariant_gate
-from igo_demo.workbench import WorkbenchEngine
+from igo_sf.geometry import eval_curb_margin4, exact_obb_sat_gap_world, prep_world_obs, state_box
+from igo_sf.specs import ALL_PRESETS
+from igo_sf.terminal_eval import TERMINAL_MODES, run_braking_invariant_gate
+from igo_sf.workbench import WorkbenchEngine
 
 _MODE_META: Dict[int, Tuple[str, str]] = {m_id: (slug, label) for m_id, slug, label in TERMINAL_MODES}
 

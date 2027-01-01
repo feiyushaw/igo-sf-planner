@@ -5,10 +5,10 @@ import math
 import unittest
 
 from benchmarks.run_ablation import format_markdown_tables, run_single_trial, summarize_by_mode
-from igo_demo.geometry import prep_world_obs
-from igo_demo.multi_sat import risk_model
-from igo_demo.specs import SAMPLE_SPEC, curvature_limit
-from igo_demo.terminal_eval import (
+from igo_sf.geometry import prep_world_obs
+from igo_sf.multi_sat import risk_model
+from igo_sf.specs import SAMPLE_SPEC, curvature_limit
+from igo_sf.terminal_eval import (
     LYAP_C_SAT,
     NOMINAL_C,
     TERMINAL_MODES,
@@ -21,7 +21,7 @@ from igo_demo.terminal_eval import (
     solve_closed_loop_lyapunov_lat,
     solve_closed_loop_lyapunov_lon,
 )
-from igo_demo.workbench import WorkbenchEngine
+from igo_sf.workbench import WorkbenchEngine
 
 
 def _make_straight_solver_and_env(obs_raw=None, v_cruise=12.0):
@@ -372,7 +372,7 @@ class TestRoute2TerminalEval(unittest.TestCase):
         self.assertIn("Aggregated Summary by Terminal Mode", md)
 
     def test_phase2_adaptive_nominal_lane_and_fixed_time_horizon(self) -> None:
-        from igo_demo.terminal_eval import _nominal_l_target
+        from igo_sf.terminal_eval import _nominal_l_target
         # Geometry-derived nearest straight lane center (split strictly by physical divider l = 1.25)
         env_open = {"p": {"v_cruise": 10.0}, "obs": [], "peer": None}
         self.assertAlmostEqual(_nominal_l_target(env_open, [40.0, 2.2, 10.0, 0.0, 0.0, 0.0]), 2.5)

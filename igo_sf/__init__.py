@@ -1,4 +1,4 @@
-"""Autonomous Driving Obstacle Avoidance Workbench — 1:1 Python Reproduction."""
+"""IGO-SF Planner: Saturation-Forwarding IGO Motion Planner & Interactive Workbench."""
 
 from .specs import ALL_PRESETS, CONTROLLERS, PARAMS_DEF, SAMPLE_SPEC, default_params
 from .workbench import WorkbenchEngine

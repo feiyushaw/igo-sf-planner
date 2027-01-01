@@ -2,10 +2,10 @@
 
 import unittest
 
-from igo_demo import fast_accel
-from igo_demo.coupled_game import MultiAgentIntentTracker, step_coupled_follower
-from igo_demo.multi_sat import risk
-from igo_demo.workbench import WorkbenchEngine
+from igo_sf import fast_accel
+from igo_sf.coupled_game import MultiAgentIntentTracker, step_coupled_follower
+from igo_sf.multi_sat import risk
+from igo_sf.workbench import WorkbenchEngine
 
 
 class TestCoupledGame(unittest.TestCase):

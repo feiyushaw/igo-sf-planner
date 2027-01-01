@@ -2,8 +2,8 @@
 
 import unittest
 
-from igo_demo.gmm_igo import GMMState, GMM_K, _normalized_component_distance
-from igo_demo.workbench import WorkbenchEngine
+from igo_sf.gmm_igo import GMMState, GMM_K, _normalized_component_distance
+from igo_sf.workbench import WorkbenchEngine
 
 
 class TestGmmIgo(unittest.TestCase):

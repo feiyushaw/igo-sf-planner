@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from igo_demo.workbench import WorkbenchEngine
+from igo_sf.workbench import WorkbenchEngine
 
 CONFIGS = [
     ("单峰 + 开环", 0, 0),

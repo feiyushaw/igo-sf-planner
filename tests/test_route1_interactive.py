@@ -4,7 +4,7 @@ import json
 import math
 import unittest
 
-from igo_demo.interactive_pub import (
+from igo_sf.interactive_pub import (
     CONFLICT_GAP_THRESHOLD,
     RESPONSE_MODE_LABELS,
     AgentTrajectoryOut,
@@ -13,9 +13,9 @@ from igo_demo.interactive_pub import (
     interpolate_traj_at_tau,
     publish_interactive_agents,
 )
-from igo_demo.pair import RESPONSE_MODES
-from igo_demo.road import RoadRefCache
-from igo_demo.workbench import WorkbenchEngine
+from igo_sf.pair import RESPONSE_MODES
+from igo_sf.road import RoadRefCache
+from igo_sf.workbench import WorkbenchEngine
 
 
 class TestRoute1InteractivePub(unittest.TestCase):

@@ -3,9 +3,9 @@
 import json
 import unittest
 
-from igo_demo.specs import ALL_PRESETS, CONTROLLERS, PARAMS_DEF
-from igo_demo.workbench import WorkbenchEngine
-from igo_demo.workbench_server import WorkbenchServerState, dispatch_request
+from igo_sf.specs import ALL_PRESETS, CONTROLLERS, PARAMS_DEF
+from igo_sf.workbench import WorkbenchEngine
+from igo_sf.workbench_server import WorkbenchServerState, dispatch_request
 
 
 class TestWorkbenchParity(unittest.TestCase):
@@ -187,8 +187,8 @@ class TestWorkbenchParity(unittest.TestCase):
 
 
     def test_native_c_accelerator_parity(self) -> None:
-        from igo_demo import fast_accel
-        from igo_demo.multi_sat import risk
+        from igo_sf import fast_accel
+        from igo_sf.multi_sat import risk
 
         if not fast_accel.is_native_available():
             self.skipTest("Native C accelerator not available")

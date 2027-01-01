@@ -2,7 +2,12 @@ __pycache__/
 *.py[cod]
 *.dylib
 *.so
+*.egg-info/
 .DS_Store
+.venv/
+.vscode/
+.idea/
 outputs/
 *.mp4
 *.pdf
+/*.html

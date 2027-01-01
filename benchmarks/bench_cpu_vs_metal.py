@@ -11,9 +11,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from igo_demo import fast_accel, metal_accel
-from igo_demo.multi_sat import risk
-from igo_demo.workbench import WorkbenchEngine
+from igo_sf import fast_accel, metal_accel
+from igo_sf.multi_sat import risk
+from igo_sf.workbench import WorkbenchEngine
 
 
 def make_batch_policies(ctrl, env_base, n: int):
