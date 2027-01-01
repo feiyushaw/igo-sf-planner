@@ -99,6 +99,7 @@ PARAMS_DEF: List[Dict[str, Any]] = [
     {"layer": "method", "key": "igo_bay_use", "label": "虚线区临时占用", "code": "0禁用/1有条件允许", "min": 0, "max": 1, "step": 1, "val": 0},
     {"layer": "method", "key": "igo_terminal_mode", "label": "终端前推与代价模式", "code": "0原版/1Qf/2前推/3三层", "min": 0, "max": 3, "step": 1, "val": 0},
     {"layer": "method", "key": "igo_horizon_mode", "label": "规划时域对齐模式", "code": "0空间域/1定长时域", "min": 0, "max": 1, "step": 1, "val": 0},
+    {"layer": "method", "key": "igo_gmm_mode", "label": "多模态混合高斯 GMM-IGO", "code": "0单峰/1三模态", "min": 0, "max": 1, "step": 1, "val": 0},
     {"layer": "method", "key": "igo_compute_backend", "label": "批前推算力引擎", "code": "0 CPU-C / 1 Metal-GPU", "min": 0, "max": 1, "step": 1, "val": 0},
     {"layer": "method", "key": "igo_batch_samples", "label": "IGO 每轮采样总数", "code": "N 采样", "min": 18, "max": 512, "step": 2, "val": 18},
     {"layer": "method", "key": "term_plan_sec", "label": "定长主规划时长", "code": "T_plan s", "min": 2.0, "max": 6.0, "step": 0.25, "val": 3.5},
@@ -174,7 +175,7 @@ FLOW_KEYS = [d["key"] for d in PARAMS_DEF if d["key"].startswith("flow_")]
 
 INIT_PARAM_KEYS = {
     "igo_moderation", "igo_focus", "igo_weave_focus", "igo_route_sequence",
-    "igo_guidance", "igo_bay_use", "igo_terminal_mode", "igo_horizon_mode", "a_0", "nav_right", "nav_s", "nav_gap",
+    "igo_guidance", "igo_bay_use", "igo_terminal_mode", "igo_horizon_mode", "igo_gmm_mode", "a_0", "nav_right", "nav_s", "nav_gap",
     "nav_exit", "flow_seed", "aggr_seed", "peer_s", "peer_v",
     "l_0", "psi_0", "kap_0", "v_0",
 }
@@ -394,6 +395,13 @@ def _build_all_33_presets() -> List[Dict[str, Any]]:
         "sub": "中道/左道多台 4.5–5.8m/s 动态慢车交错 · 动态预测+残差闭环",
         "ctrl": "multi_sat_fwd", "obsMode": "dyn_convoy", "roadType": "straight",
         "p": {**base_p, "sight_dist": 60, "v_cruise": 12.0, "v_0": 12.0, "igo_terminal_mode": 2},
+    })
+    # #35 gmm_symmetric (Stage A: Symmetric obstacle homotopy-lock GMM-IGO test)
+    presets.append({
+        "name": "对称正撞·多模态GMM",
+        "sub": "正中对称障碍群 + 横向感知微噪 · 三模态混合高斯防左右震荡",
+        "ctrl": "multi_sat_fwd", "obsMode": "gmm_symmetric", "roadType": "straight",
+        "p": {**base_p, "sight_dist": 55, "v_cruise": 11.0, "v_0": 11.0, "obs_amp": 0.14, "obs_period": 0.55, "igo_terminal_mode": 2, "igo_gmm_mode": 1},
     })
 
     for pr in presets:

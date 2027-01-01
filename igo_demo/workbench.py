@@ -398,6 +398,13 @@ class WorkbenchEngine:
             self.add_obstacle(42.0, 2.45, 0.0, 5.6, 2.00, "truck", vx=5.5, target_l=2.45, dyn_mode="slow_truck")
             self.add_obstacle(64.0, 0.0, 0.0, 4.6, 1.90, "car", vx=5.8, target_l=0.0, dyn_mode="cruise")
             self.add_obstacle(86.0, 2.45, 0.0, 5.8, 2.00, "truck", vx=4.8, target_l=0.0, dyn_mode="cut_in")
+        elif mode == "gmm_symmetric":
+            if not preserve_auto:
+                st["autoSpawn"] = False
+            # Symmetric centered obstacles where left & right homotopy costs are nearly tied
+            self.add_obstacle(22.0, 0.0, 0.0, 4.6, 2.00, "car")
+            self.add_obstacle(50.0, 0.0, 0.0, 4.8, 2.05, "truck")
+            self.add_obstacle(78.0, 0.0, 0.0, 4.6, 2.00, "car")
         elif mode == "sudden":
             if not preserve_auto:
                 st["autoSpawn"] = True
@@ -1104,6 +1111,7 @@ class WorkbenchEngine:
                 "igoElite": bool(c.get("igoElite")),
                 "igoAltMode": bool(c.get("igoAltMode")),
                 "igoFade": round(c.get("igoFade", 1.0), 3),
+                "gmmMode": c.get("gmmMode"),
                 "env": {
                     "brake": bool(c_env.get("brake")),
                     "decel": bool(c_env.get("decel")),
@@ -1154,6 +1162,7 @@ class WorkbenchEngine:
                 "preSteerRem": round(ch.get("preSteerRem", 0.0), 2),
                 "mfFrames": ch.get("mfFrames", 1),
                 "nModes": ch.get("nModes", 1),
+                "gmm": ch.get("gmm"),
                 "noise": ns_out,
             }
 

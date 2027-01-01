@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .evaluation import EvaluationTracker
 from .fast_accel import can_use_native_rollout, run_native_batch_rollout, run_native_rollout
+from .gmm_igo import GMMState, GMM_K, classify_homotopy_mode, get_igo_gmm_mode
 from .metal_accel import can_use_metal_batch, run_metal_batch_rollout
 from .terminal_eval import evaluate_terminal, get_terminal_mode
 from .geometry import body_bounds_at, exact_obb_sat_gap_world, prep_world_obs, vehicle_box
@@ -166,10 +167,12 @@ class MultiSatSolver:
         self.planner_params_fn = planner_params_fn
         self.is_ego_solver = is_ego_solver
         self.eval_tracker = EvaluationTracker()
+        self.gmm_state = GMMState()
         self.tracks: Dict[int, Dict[str, Any]] = {}
         self.reset()
 
     def reset(self) -> None:
+        self.gmm_state.reset()
         self.muL: Dict[int, float] = {}
         self.sigL: Dict[int, float] = {}
         self.muV: Dict[int, float] = {}
@@ -1875,6 +1878,17 @@ class MultiSatSolver:
                 noise["saturated"] += 1
             return sat_c2(delta, scale * gain)
 
+        gmm_enabled = bool(self.is_ego_solver and get_igo_gmm_mode(p) == 1)
+        gmm_diag: Optional[Dict[str, Any]] = None
+        if gmm_enabled:
+            gmm_ml, gmm_sl, gmm_mv, gmm_sv, gmm_mc, gmm_sc = self.gmm_state.extract_window(
+                k0, M, x[1], env_changed, lead_cap, pred_res_expand=residual_expanded
+            )
+            act_k = self.gmm_state.active_mode
+            ml, sl, mv, sv = list(gmm_ml[act_k]), list(gmm_sl[act_k]), list(gmm_mv[act_k]), list(gmm_sv[act_k])
+            mc, sc = list(gmm_mc[act_k]), list(gmm_sc[act_k])
+            gmm_last_upd: Optional[Dict[str, Any]] = None
+
         search_rounds = 0
         for it in range(n_iters):
             search_rounds += 1
@@ -1969,15 +1983,22 @@ class MultiSatSolver:
             cfg_pairs = max(N_PAIRS, int(round(float(p.get("igo_batch_samples", 18)) / 2.0)))
             n_pairs_u = (2 if comfortable else 4) if (peer and peer.get("slow")) else (2 if refine_noise else (4 if comfortable else (6 if holding_stop else cfg_pairs)))
             off_z = self.planTick * n_pairs_u if refine_noise else 0
-            mid_k = M // 2
-            for mi in range(n_pairs_u):
-                z_row = Z_TABLE[(off_z + it * N_PAIRS + mi) % len(Z_TABLE)]
-                for sgn in (1.0, -1.0):
-                    dzV0, dzV1 = sgn * z_row[M % MAX_D], sgn * z_row[(M + 1) % MAX_D]
-                    la = [clamp(ml[i] + sl[i] * gain * sgn * z_row[i % MAX_D], L_LO, L_HI) for i in range(M)]
-                    va = [clamp(mv[i] + sv[i] * gain * (dzV0 if i < mid_k else dzV1), V_LO, V_HI) for i in range(M)]
-                    ca = [clamp(mc[d] + sc[d] * gain * sgn * z_row[(M + 2 + d) % MAX_D], C_LO[d], lead_cap if d == 1 else C_HI[d]) for d in range(C_DIM)]
-                    pending.append({"lA": la, "vA": va, "cA": ca})
+            if gmm_enabled:
+                gmm_props = self.gmm_state.sample_proposals(
+                    gmm_ml, gmm_sl, gmm_mv, gmm_sv, gmm_mc, gmm_sc,
+                    max(n_pairs_u, 9), Z_TABLE, it, off_z, gain, lead_cap, M, MAX_D, C_DIM,
+                )
+                pending.extend(gmm_props)
+            else:
+                mid_k = M // 2
+                for mi in range(n_pairs_u):
+                    z_row = Z_TABLE[(off_z + it * N_PAIRS + mi) % len(Z_TABLE)]
+                    for sgn in (1.0, -1.0):
+                        dzV0, dzV1 = sgn * z_row[M % MAX_D], sgn * z_row[(M + 1) % MAX_D]
+                        la = [clamp(ml[i] + sl[i] * gain * sgn * z_row[i % MAX_D], L_LO, L_HI) for i in range(M)]
+                        va = [clamp(mv[i] + sv[i] * gain * (dzV0 if i < mid_k else dzV1), V_LO, V_HI) for i in range(M)]
+                        ca = [clamp(mc[d] + sc[d] * gain * sgn * z_row[(M + 2 + d) % MAX_D], C_LO[d], lead_cap if d == 1 else C_HI[d]) for d in range(C_DIM)]
+                        pending.append({"lA": la, "vA": va, "cA": ca})
 
             eval_fast_batch(pending)
             pop.extend(pending)
@@ -2040,59 +2061,81 @@ class MultiSatSolver:
             feas_pop = [c for c in pop if c["res"]["valid"]]
             top_valid = feas_pop[:3]
 
-            clusters: List[List[Dict[str, Any]]] = [[], [], []]
-            n_k = min(3, M)
-            for cand in feas_pop:
-                l_near = sum(cand["lA"][:n_k]) / n_k
-                clusters[0 if l_near > 0.90 else (2 if l_near < -0.90 else 1)].append(cand)
-            active_cl = sorted([cl for cl in clusters if cl], key=lambda cl: cl[0]["res"]["branchScore"])
-            n_valid_modes = len(active_cl)
-            win_pool = active_cl[0] if active_cl else pop
-            mu_eff = max(1, min(len(win_pool), max(2, int(len(win_pool) * 0.45)))) if feas_pop else min(3, len(win_pool))
-            if focus_mode == 2 and any(c.get("focusRepair") for c in win_pool[:mu_eff]):
-                focus_meta["repairsAdopted"] += 1
-            wts = [max(1e-3, math.log(mu_eff + 0.5) - math.log(r + 1)) for r in range(mu_eff)]
-            ws = sum(wts)
-            wts = [w / ws for w in wts]
-
-            for i in range(M):
-                tgt_l = sum(wts[r] * win_pool[r]["lA"][i] for r in range(mu_eff))
-                tgt_v = sum(wts[r] * win_pool[r]["vA"][i] for r in range(mu_eff))
-                ol, ov = ml[i], mv[i]
-                ml[i] = clamp(ol + update_mean(eta_mu * (tgt_l - ol), 0.40), L_LO, L_HI)
-                mv[i] = clamp(ov + update_mean(eta_mu * (tgt_v - ov), 0.12), V_LO, V_HI)
-                vl = sum(wts[r] * (win_pool[r]["lA"][i] - ol) ** 2 for r in range(mu_eff))
-                vv = sum(wts[r] * (win_pool[r]["vA"][i] - ov) ** 2 for r in range(mu_eff))
-                sl[i] = clamp(math.sqrt((1.0 - eta_sig) * sl[i] * sl[i] + eta_sig * vl), 0.14, 2.10)
-                sv[i] = clamp(math.sqrt((1.0 - eta_sig) * sv[i] * sv[i] + eta_sig * vv), 0.05, 0.34)
-
-            mf_pool = []
-            if active_cl:
-                for ci, cl in enumerate(active_cl):
-                    mf_pool.extend(cl[: (6 if ci == 0 else 2)])
+            if gmm_enabled:
+                gmm_last_upd = self.gmm_state.update_from_population(
+                    pop, gmm_ml, gmm_sl, gmm_mv, gmm_sv, gmm_mc, gmm_sc,
+                    M, C_DIM, eta_mu, eta_sig, eta_mu_c, eta_sig_c, lead_cap, x[1], update_mean,
+                )
+                cm = gmm_last_upd["chosenMode"]
+                ml, sl = list(gmm_ml[cm]), list(gmm_sl[cm])
+                mv, sv = list(gmm_mv[cm]), list(gmm_sv[cm])
+                mc, sc = list(gmm_mc[cm]), list(gmm_sc[cm])
+                n_valid_modes = len(gmm_last_upd["validModes"])
+                # Pick elite strictly from the hysteresis-selected homotopy mode if available
+                cm_best = gmm_last_upd["modeBest"][cm]
+                if cm_best is not None:
+                    elite = cm_best
+                mu_eff = max(1, min(3, gmm_last_upd["modeFeasCnt"][cm]))
+                mf_pool = [c for c in gmm_last_upd["modeBest"] if c is not None] or pop[:3]
+                other_modes = [k for k in gmm_last_upd["validModes"] if k != cm]
+                if other_modes:
+                    alt_k = min(other_modes, key=lambda k: float(gmm_last_upd["modeScores"][k]))
+                    if gmm_last_upd["modeBest"][alt_k] is not None:
+                        alt_mode_res = gmm_last_upd["modeBest"][alt_k]["res"]
             else:
-                mf_pool = pop[:4]
-            if active_anchors and feas_pop:
-                scored = []
-                for cand in mf_pool:
-                    errs: Dict[str, float] = {}
-                    scored.append((eval_mf_anchor(cand["lA"], cand["vA"], cand["cA"], cand["res"]["branchScore"], errs), errs, cand))
-                scored.sort(key=lambda t: t[0])
-                anchor_evidence = scored[0][1]
-                mf_pool = [t[2] for t in scored]
-            mu_eff_c = max(1, min(max(2, int(len(mf_pool) * 0.55)), len(mf_pool)))
-            wtsc = [max(1e-3, math.log(mu_eff_c + 0.5) - math.log(r + 1)) for r in range(mu_eff_c)]
-            wsc = sum(wtsc)
-            wtsc = [w / wsc for w in wtsc]
-            for d in range(C_DIM):
-                tgt_c = sum(wtsc[r] * mf_pool[r]["cA"][d] for r in range(mu_eff_c))
-                oc = mc[d]
-                mc[d] = clamp(oc + update_mean(eta_mu_c * (tgt_c - oc), C_SIG0[d]), C_LO[d], C_HI[d])
-                vc_v = sum(wtsc[r] * (mf_pool[r]["cA"][d] - oc) ** 2 for r in range(mu_eff_c))
-                sc[d] = clamp(math.sqrt((1.0 - eta_sig_c) * sc[d] * sc[d] + eta_sig_c * vc_v), C_SIG_MIN[d], C_SIG_MAX[d])
+                clusters: List[List[Dict[str, Any]]] = [[], [], []]
+                n_k = min(3, M)
+                for cand in feas_pop:
+                    l_near = sum(cand["lA"][:n_k]) / n_k
+                    clusters[0 if l_near > 0.90 else (2 if l_near < -0.90 else 1)].append(cand)
+                active_cl = sorted([cl for cl in clusters if cl], key=lambda cl: cl[0]["res"]["branchScore"])
+                n_valid_modes = len(active_cl)
+                win_pool = active_cl[0] if active_cl else pop
+                mu_eff = max(1, min(len(win_pool), max(2, int(len(win_pool) * 0.45)))) if feas_pop else min(3, len(win_pool))
+                if focus_mode == 2 and any(c.get("focusRepair") for c in win_pool[:mu_eff]):
+                    focus_meta["repairsAdopted"] += 1
+                wts = [max(1e-3, math.log(mu_eff + 0.5) - math.log(r + 1)) for r in range(mu_eff)]
+                ws = sum(wts)
+                wts = [w / ws for w in wts]
 
-            if len(active_cl) > 1:
-                alt_mode_res = active_cl[1][0]["res"]
+                for i in range(M):
+                    tgt_l = sum(wts[r] * win_pool[r]["lA"][i] for r in range(mu_eff))
+                    tgt_v = sum(wts[r] * win_pool[r]["vA"][i] for r in range(mu_eff))
+                    ol, ov = ml[i], mv[i]
+                    ml[i] = clamp(ol + update_mean(eta_mu * (tgt_l - ol), 0.40), L_LO, L_HI)
+                    mv[i] = clamp(ov + update_mean(eta_mu * (tgt_v - ov), 0.12), V_LO, V_HI)
+                    vl = sum(wts[r] * (win_pool[r]["lA"][i] - ol) ** 2 for r in range(mu_eff))
+                    vv = sum(wts[r] * (win_pool[r]["vA"][i] - ov) ** 2 for r in range(mu_eff))
+                    sl[i] = clamp(math.sqrt((1.0 - eta_sig) * sl[i] * sl[i] + eta_sig * vl), 0.14, 2.10)
+                    sv[i] = clamp(math.sqrt((1.0 - eta_sig) * sv[i] * sv[i] + eta_sig * vv), 0.05, 0.34)
+
+                mf_pool = []
+                if active_cl:
+                    for ci, cl in enumerate(active_cl):
+                        mf_pool.extend(cl[: (6 if ci == 0 else 2)])
+                else:
+                    mf_pool = pop[:4]
+                if active_anchors and feas_pop:
+                    scored = []
+                    for cand in mf_pool:
+                        errs: Dict[str, float] = {}
+                        scored.append((eval_mf_anchor(cand["lA"], cand["vA"], cand["cA"], cand["res"]["branchScore"], errs), errs, cand))
+                    scored.sort(key=lambda t: t[0])
+                    anchor_evidence = scored[0][1]
+                    mf_pool = [t[2] for t in scored]
+                mu_eff_c = max(1, min(max(2, int(len(mf_pool) * 0.55)), len(mf_pool)))
+                wtsc = [max(1e-3, math.log(mu_eff_c + 0.5) - math.log(r + 1)) for r in range(mu_eff_c)]
+                wsc = sum(wtsc)
+                wtsc = [w / wsc for w in wtsc]
+                for d in range(C_DIM):
+                    tgt_c = sum(wtsc[r] * mf_pool[r]["cA"][d] for r in range(mu_eff_c))
+                    oc = mc[d]
+                    mc[d] = clamp(oc + update_mean(eta_mu_c * (tgt_c - oc), C_SIG0[d]), C_LO[d], C_HI[d])
+                    vc_v = sum(wtsc[r] * (mf_pool[r]["cA"][d] - oc) ** 2 for r in range(mu_eff_c))
+                    sc[d] = clamp(math.sqrt((1.0 - eta_sig_c) * sc[d] * sc[d] + eta_sig_c * vc_v), C_SIG_MIN[d], C_SIG_MAX[d])
+
+                if len(active_cl) > 1:
+                    alt_mode_res = active_cl[1][0]["res"]
             iter_cloud = []
             for r, c in enumerate(pop):
                 item = c["res"]
@@ -2151,6 +2194,19 @@ class MultiSatSolver:
             p_ex = self.rollout(initial, {**env_base, "pol": p_pol, "brake": False}, False)
             if p_ex["valid"]:
                 best_exact = p_ex
+
+        if gmm_enabled:
+            if gmm_last_upd is not None:
+                gmm_diag = self.gmm_state.commit_window(
+                    k0, M, gmm_ml, gmm_sl, gmm_mv, gmm_sv, gmm_mc, gmm_sc,
+                    gmm_last_upd["chosenMode"], gmm_last_upd["modeScores"],
+                    gmm_last_upd["modeFeasCnt"], gmm_last_upd["hystHeld"],
+                )
+            else:
+                gmm_diag = self.gmm_state.commit_window(
+                    k0, M, gmm_ml, gmm_sl, gmm_mv, gmm_sv, gmm_mc, gmm_sc,
+                    self.gmm_state.active_mode, [None, None, None], [0, 0, 0], False,
+                )
 
         for i in range(M):
             kk = k0 + i
@@ -2264,6 +2320,7 @@ class MultiSatSolver:
             "mfFrames": 1 + len(active_anchors), "nModes": n_valid_modes,
             "residualExpanded": residual_expanded,
             "predResidual": round(pred_res_fb, 3),
+            "gmm": gmm_diag,
         }
 
         vis_cloud = [c for c in fan_samples if c and c is not best and c.get("X") and len(c["X"]) > 1]
