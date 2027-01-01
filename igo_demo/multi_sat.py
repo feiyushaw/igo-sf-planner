@@ -4,7 +4,15 @@ import math
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .coupled_game import get_igo_game_mode, step_coupled_follower
+from .coupled_game import (
+    BELIEF_BRANCH_MIN_W,
+    POL_ASSERT,
+    POL_YIELD,
+    belief_weights_from_obs,
+    get_igo_game_mode,
+    is_dynamic_obs,
+    step_belief_branch_list,
+)
 from .evaluation import EvaluationTracker
 from .fast_accel import can_use_native_rollout, run_native_batch_rollout, run_native_rollout
 from .gmm_igo import GMMState, GMM_K, classify_homotopy_mode, get_igo_gmm_mode
@@ -383,7 +391,32 @@ class MultiSatSolver:
         c, sn = math.cos(yaw), math.sin(yaw)
         m = env["m"]
         coupled_live = bool(env.get("_coupledObsLive"))
-        for o in env["obs"]:
+        obs_assert = env.get("_obsAssert")
+        obs_weights = env.get("_obsWeights")
+        cvar_rate = 0.0
+        for idx_o, o in enumerate(env["obs"]):
+            if coupled_live and obs_assert is not None and is_dynamic_obs(o):
+                oa = obs_assert[idx_o]
+                wy, wa = obs_weights[idx_o]
+                d_y = exact_obb_sat_gap_world(rx, ry, yaw, o)
+                d_a = exact_obb_sat_gap_world(rx, ry, yaw, oa)
+                if wy >= BELIEF_BRANCH_MIN_W and d_y < mg:
+                    mg, obs_l, obs_s, obs_is_peer = d_y, o["l"], o["s"], False
+                if wa >= BELIEF_BRANCH_MIN_W and d_a < mg:
+                    mg, obs_l, obs_s, obs_is_peer = d_a, oa["l"], oa["s"], False
+                if wy < BELIEF_BRANCH_MIN_W and wa < BELIEF_BRANCH_MIN_W:
+                    if d_y < mg:
+                        mg, obs_l, obs_s, obs_is_peer = d_y, o["l"], o["s"], False
+                    if d_a < mg:
+                        mg, obs_l, obs_s, obs_is_peer = d_a, oa["l"], oa["s"], False
+                if d_y <= 2.2:
+                    force += wy * self.obstacle_feedback(o, l, rx, ry, c, sn, v, k, m)
+                if d_a <= 2.2:
+                    force += wa * self.obstacle_feedback(oa, l, rx, ry, c, sn, v, k, m)
+                tg = (m["hard"] + 0.45) - d_a
+                if tg > 0.0:
+                    cvar_rate += 1.6 * wa * tg * tg
+                continue
             ovx = float(o.get("vx", 0.0))
             ovy = float(o.get("vy", 0.0))
             if (not coupled_live) and elapsed > 1e-6 and (abs(ovx) > 1e-4 or abs(ovy) > 1e-4):
@@ -465,7 +498,7 @@ class MultiSatSolver:
                 continue
             ml = min(ml, left)
             force += (1.0 if h_off > 0 else 0.35) * (risk(right, m["curbSpan"], v, k, m) - risk(left, m["curbSpan"], v, k, m))
-        return {"mg": mg, "mc": min(ml, mr), "ml": ml, "mr": mr, "obsL": obs_l, "obsS": obs_s, "obsIsPeer": obs_is_peer, "force": force, "noiseGap": noise_gap, "peerBox": peer_box, "modeLoss": mode_loss}
+        return {"mg": mg, "mc": min(ml, mr), "ml": ml, "mr": mr, "obsL": obs_l, "obsS": obs_s, "obsIsPeer": obs_is_peer, "force": force, "noiseGap": noise_gap, "peerBox": peer_box, "modeLoss": mode_loss, "cvarRate": cvar_rate}
 
     def forecast_pass(self, x: Sequence[float], env: Dict[str, Any], elapsed: float) -> Optional[Dict[str, Any]]:
         s, l, v, a, e = x[0], x[1], x[2], x[3], x[4]
@@ -715,11 +748,15 @@ class MultiSatSolver:
         bank = response_bank(peer) if (peer and peer.get("weights")) else None
         coupled_on = bool((not brake) and get_igo_game_mode(p) == 1 and env["obs"])
         if coupled_on:
-            loc_obs = [dict(o) for o in env["obs"]]
-            roll_env = {**env, "obs": loc_obs, "_coupledObsLive": True}
+            loc_obs_y = [dict(o) for o in env["obs"]]
+            loc_obs_a = [dict(o) for o in env["obs"]]
+            obs_w_pair = [belief_weights_from_obs(o) for o in env["obs"]]
+            roll_env = {**env, "obs": loc_obs_y, "_obsAssert": loc_obs_a, "_obsWeights": obs_w_pair, "_coupledObsLive": True}
             roll_road = self.turn_road if p.get("turnAt") else self.ad_road
         else:
-            loc_obs = []
+            loc_obs_y = []
+            loc_obs_a = []
+            obs_w_pair = []
             roll_env = env
             roll_road = None
 
@@ -845,22 +882,12 @@ class MultiSatSolver:
             if bank is not None:
                 step_responses(bank, peer, x, elapsed + h + float(p.get("act_delay_ms", 0.0)) * 0.001)
             if coupled_on:
-                soc_sum = 0.0
-                for lo in loc_obs:
-                    v_des_o = float(lo.get("vDes", lo.get("vx", 0.0)))
-                    is_ci = str(lo.get("dynMode", "static")) == "cut_in"
-                    if (not is_ci) and abs(v_des_o) <= 1e-4 and abs(float(lo.get("vx", 0.0))) <= 1e-4:
-                        continue
-                    sn_o, ln_o, vxn_o, vyn_o, _, sr_o = step_coupled_follower(
-                        float(lo["s"]), float(lo["l"]), float(lo.get("vx", 0.0)), v_des_o,
-                        float(lo.get("originL", lo["l"])), float(lo.get("targetL", lo["l"])),
-                        is_ci, float(lo.get("politeness", 0.45)), s, l, v, h,
-                    )
-                    yaw_rel = clamp(math.atan2(vyn_o, max(2.5, vxn_o)), -0.32, 0.32) if abs(vyn_o) > 1e-4 else 0.0
-                    owx, owy, oyaw, _, _ = roll_road.frenet_to_world(sn_o, ln_o, yaw_rel)
-                    lo["s"], lo["l"], lo["vx"], lo["vy"] = sn_o, ln_o, vxn_o, vyn_o
-                    lo["wx"], lo["wy"], lo["bx"], lo["by"] = owx, owy, math.cos(oyaw), math.sin(oyaw)
-                    soc_sum += sr_o
+                sr_y = step_belief_branch_list(loc_obs_y, POL_YIELD, s, l, v, roll_road, h)
+                sr_a = step_belief_branch_list(loc_obs_a, POL_ASSERT, s, l, v, roll_road, h)
+                soc_sum = sum(
+                    obs_w_pair[idx_o][0] * sr_y[idx_o] + obs_w_pair[idx_o][1] * sr_a[idx_o]
+                    for idx_o in range(len(loc_obs_y))
+                ) + geo["cvarRate"]
                 soc_dt = h * soc_sum / (1.0 + 0.20 * elapsed * elapsed)
                 terms["response"] += soc_dt
                 if elapsed < 5.0:
@@ -2249,11 +2276,13 @@ class MultiSatSolver:
                     k0, M, gmm_ml, gmm_sl, gmm_mv, gmm_sv, gmm_mc, gmm_sc,
                     gmm_last_upd["chosenMode"], gmm_last_upd["modeScores"],
                     gmm_last_upd["modeFeasCnt"], gmm_last_upd["hystHeld"],
+                    avg_entropy=float(gmm_last_upd.get("avgEntropy", 0.0)),
                 )
             else:
                 gmm_diag = self.gmm_state.commit_window(
                     k0, M, gmm_ml, gmm_sl, gmm_mv, gmm_sv, gmm_mc, gmm_sc,
                     self.gmm_state.active_mode, [None, None, None], [0, 0, 0], False,
+                    avg_entropy=0.0,
                 )
 
         for i in range(M):

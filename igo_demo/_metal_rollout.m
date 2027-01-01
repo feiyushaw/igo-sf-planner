@@ -44,8 +44,8 @@ typedef struct {
 typedef struct {
     float wx, wy, bx, by, len, wid, s, l;
     float vx, vy, target_l, v_des;
-    float origin_l, politeness;
-    int32_t is_cut_in, pad1;
+    float origin_l, w_yield, w_assert;
+    int32_t is_cut_in;
 } MetalObs;
 
 typedef struct {
@@ -119,8 +119,8 @@ struct MetalParams {
 struct MetalObs {
     float wx, wy, bx, by, len, wid, s, l;
     float vx, vy, target_l, v_des;
-    float origin_l, politeness;
-    int is_cut_in, pad1;
+    float origin_l, w_yield, w_assert;
+    int is_cut_in;
 };
 
 struct MetalOut {
@@ -334,44 +334,77 @@ inline void shaped_act_step_m(const thread float u[2], float prev_w, const threa
     avg_b[1] = u[1] + (b[1] - u[1]) * r_avg;
 }
 
-inline float step_coupled_obs_m(
-    thread MetalObs *loc_obs, int n_obs, const thread float x_ego[6], constant MetalParams &p,
+inline float sig_f(float z) {
+    return 1.0f / (1.0f + exp(-clamp_f(z, -20.0f, 20.0f)));
+}
+
+inline bool is_dyn_obs_m(MetalObs o) {
+    return (o.is_cut_in != 0) || (fabs(o.v_des) > 1e-4f) || (fabs(o.vx) > 1e-4f);
+}
+
+inline void step_coupled_branch_m(
+    thread MetalObs *loc_obs, int n_obs, float pol, const thread float x_ego[6], constant MetalParams &p,
     device const float *rX, device const float *rY, device const float *rTh, device const float *rK,
-    float h, float elapsed
+    float h, thread float *sr_out
 ) {
     float ego_s = x_ego[0], ego_l = x_ego[1], ego_v = x_ego[2];
-    float soc_sum = 0.0f;
+    float snap_s[16], snap_l[16], snap_vx[16], snap_len[16];
+    for (int i = 0; i < n_obs; i++) {
+        snap_s[i] = loc_obs[i].s;
+        snap_l[i] = loc_obs[i].l;
+        snap_vx[i] = loc_obs[i].vx;
+        snap_len[i] = loc_obs[i].len;
+        sr_out[i] = 0.0f;
+    }
     for (int i = 0; i < n_obs; i++) {
         MetalObs o = loc_obs[i];
-        if (!o.is_cut_in && fabs(o.v_des) <= 1e-4f && fabs(o.vx) <= 1e-4f) continue;
-        float pol = o.politeness;
-        float a_cmd = clamp_f(1.4f * (o.v_des - o.vx), -3.5f, 2.0f);
-        if (fabs(ego_l - o.l) < 1.85f) {
-            float ds = ego_s - o.s - 4.3f;
+        if (!is_dyn_obs_m(o)) continue;
+        float s_o = snap_s[i], l_o = snap_l[i], vx_o = snap_vx[i], len_o = snap_len[i];
+        float a_cmd = clamp_f(1.4f * (o.v_des - vx_o), -3.5f, 2.0f);
+        float dl_ego = fabs(ego_l - l_o);
+        if (dl_ego < 2.6f) {
+            float ds = ego_s - s_o - 4.3f;
             if (ds > 0.0f && ds < 22.0f) {
-                float dv = o.vx - ego_v;
-                float s_star = 2.2f + (0.65f + 0.85f * pol) * o.vx + max(0.0f, o.vx * dv) / 3.5f;
+                float dv = vx_o - ego_v;
+                float s_star = 2.2f + (0.65f + 0.85f * pol) * vx_o + max(0.0f, vx_o * dv) / 3.5f;
                 if (ds < s_star) {
+                    float lat_ov = sig_f(3.2f * (1.85f - dl_ego));
                     float ratio = s_star / max(0.8f, ds);
-                    a_cmd = min(a_cmd, -(0.35f + 0.65f * pol) * 3.8f * min(2.2f, ratio * ratio - 1.0f));
+                    a_cmd = min(a_cmd, -lat_ov * (0.35f + 0.65f * pol) * 3.8f * min(2.2f, ratio * ratio - 1.0f));
+                }
+            }
+        }
+        for (int j = 0; j < n_obs; j++) {
+            if (j == i) continue;
+            if (fabs(snap_l[j] - l_o) < 1.85f) {
+                float ds_k = snap_s[j] - s_o - (0.5f * (snap_len[j] + len_o) + 0.3f);
+                if (ds_k > 0.0f && ds_k < 22.0f) {
+                    float dv_k = vx_o - snap_vx[j];
+                    float s_star_k = 2.2f + 1.15f * vx_o + max(0.0f, vx_o * dv_k) / 3.5f;
+                    if (ds_k < s_star_k) {
+                        float ratio_k = s_star_k / max(0.8f, ds_k);
+                        a_cmd = min(a_cmd, -3.4f * min(2.2f, ratio_k * ratio_k - 1.0f));
+                    }
                 }
             }
         }
         a_cmd = clamp_f(a_cmd, -5.5f, 2.0f);
-        float vx_next = clamp_f(o.vx + a_cmd * h, 0.0f, max(o.v_des, 14.0f));
-        float s_next = o.s + 0.5f * (o.vx + vx_next) * h;
+        float vx_next = clamp_f(vx_o + a_cmd * h, 0.0f, max(o.v_des, 14.0f));
+        float s_next = s_o + 0.5f * (vx_o + vx_next) * h;
         float vy = 0.0f, abort_pen = 0.0f;
-        if (o.is_cut_in) {
-            float rel_s = ego_s - o.s;
-            bool ego_claims = (rel_s > -5.0f && rel_s < 7.0f) && (ego_v > o.vx - 0.8f) && (fabs(ego_l - o.target_l) < 1.55f);
-            if (ego_claims && pol > 0.28f) {
-                vy = clamp_f(0.85f * pol * (o.origin_l - o.l), -0.95f, 0.95f);
-                abort_pen = fabs(o.target_l - o.l);
-            } else if ((o.s - ego_s) < 40.0f && (o.s - ego_s) > -6.0f && fabs(o.target_l - o.l) > 0.03f) {
-                vy = clamp_f(0.85f * (o.target_l - o.l), -1.05f, 1.05f);
-            }
+        if (o.is_cut_in != 0) {
+            float rel_s = ego_s - s_o;
+            float alpha_s = sig_f(0.8f * (rel_s + 5.0f)) * sig_f(0.8f * (7.0f - rel_s));
+            float alpha_l = sig_f(2.4f * (1.55f - fabs(ego_l - o.target_l)));
+            float alpha_v = sig_f(1.5f * (ego_v - vx_o + 0.8f));
+            float yield_blend = clamp_f(pol * alpha_s * alpha_l * alpha_v, 0.0f, 1.0f);
+            float go_win = sig_f(0.35f * (40.0f - (s_o - ego_s))) * sig_f(0.5f * ((s_o - ego_s) + 6.0f));
+            float vy_go = clamp_f(0.85f * (o.target_l - l_o), -1.05f, 1.05f) * go_win;
+            float vy_back = clamp_f(0.85f * (o.origin_l - l_o), -0.95f, 0.95f);
+            vy = (1.0f - yield_blend) * vy_go + yield_blend * vy_back;
+            abort_pen = yield_blend * fabs(o.target_l - l_o);
         }
-        float l_next = clamp_f(o.l + vy * h, -3.4f, 3.4f);
+        float l_next = clamp_f(l_o + vy * h, -3.4f, 3.4f);
         float yaw_rel = fabs(vy) > 1e-4f ? clamp_f(atan2(vy, max(2.5f, vx_next)), -0.32f, 0.32f) : 0.0f;
         float owx, owy, oyaw;
         road_f2w_m(s_next, l_next, yaw_rel, p, rX, rY, rTh, rK, owx, owy, oyaw);
@@ -379,26 +412,40 @@ inline float step_coupled_obs_m(
         o.wx = owx; o.wy = owy; o.bx = cos(oyaw); o.by = sin(oyaw);
         loc_obs[i] = o;
         float brk_ex = max(0.0f, -a_cmd - 0.4f);
-        soc_sum += 0.28f * brk_ex * brk_ex + 0.35f * abort_pen * abort_pen;
+        sr_out[i] = 0.28f * brk_ex * brk_ex + 0.35f * abort_pen * abort_pen;
     }
-    return h * soc_sum / (1.0f + 0.20f * elapsed * elapsed);
 }
 
 inline void clearance_m_coupled(
     const thread float x[6], constant MetalParams &p,
     device const float *rX, device const float *rY, device const float *rTh, device const float *rK,
-    thread const MetalObs *loc_obs, int n_obs,
-    thread float &mg, thread float &mc, thread float &ml, thread float &mr, thread float &force
+    thread const MetalObs *loc_obs_y, thread const MetalObs *loc_obs_a, int n_obs,
+    thread float &mg, thread float &mc, thread float &ml, thread float &mr, thread float &force, thread float &cvar_rate
 ) {
     float s = x[0], l = x[1], v = x[2], e = x[4], k = x[5];
     float rx, ry, yaw;
     road_f2w_m(s, l, e, p, rX, rY, rTh, rK, rx, ry, yaw);
     float c = cos(yaw), sn = sin(yaw);
-    mg = 99.0f; ml = 99.0f; mr = 99.0f; force = 0.0f;
+    mg = 99.0f; ml = 99.0f; mr = 99.0f; force = 0.0f; cvar_rate = 0.0f;
     for (int i = 0; i < n_obs; i++) {
-        float d = obb_gap_m(rx, ry, yaw, loc_obs[i]);
-        if (d < mg) mg = d;
-        if (d <= 2.2f) force += obs_feedback_m(loc_obs[i], l, rx, ry, c, sn, v, k, p.hard, p.obs_span, p.delay);
+        MetalObs oy = loc_obs_y[i];
+        if (is_dyn_obs_m(oy)) {
+            MetalObs oa = loc_obs_a[i];
+            float wy = oy.w_yield, wa = oy.w_assert;
+            float d_y = obb_gap_m(rx, ry, yaw, oy);
+            float d_a = obb_gap_m(rx, ry, yaw, oa);
+            if (wy >= 0.15f && d_y < mg) mg = d_y;
+            if (wa >= 0.15f && d_a < mg) mg = d_a;
+            if (wy < 0.15f && wa < 0.15f) mg = min(mg, min(d_y, d_a));
+            if (d_y <= 2.2f) force += wy * obs_feedback_m(oy, l, rx, ry, c, sn, v, k, p.hard, p.obs_span, p.delay);
+            if (d_a <= 2.2f) force += wa * obs_feedback_m(oa, l, rx, ry, c, sn, v, k, p.hard, p.obs_span, p.delay);
+            float tg = (p.hard + 0.45f) - d_a;
+            if (tg > 0.0f) cvar_rate += 1.6f * wa * tg * tg;
+        } else {
+            float d = obb_gap_m(rx, ry, yaw, oy);
+            if (d < mg) mg = d;
+            if (d <= 2.2f) force += obs_feedback_m(oy, l, rx, ry, c, sn, v, k, p.hard, p.obs_span, p.delay);
+        }
     }
     for (int corner = 0; corner < 4; corner++) {
         float h_off = corner < 2 ? P_FRONT : -R_REAR;
@@ -613,8 +660,14 @@ kernel void metal_batch_rollout(
     float lat_travel = 0.0f, hard_loss = 0.0f;
     float t_obs = 0.0f, t_edge = 0.0f, l2_clear = 0.0f, ay_int = 0.0f, rturn_int = 0.0f, v_loss_int = 0.0f, t_resp = 0.0f;
     bool coupled_on = (p.game_mode == 1 && p.n_obs > 0 && p.n_obs <= 16);
-    MetalObs loc_obs[16];
-    if (coupled_on) { for (int oi = 0; oi < p.n_obs; oi++) loc_obs[oi] = obs[oi]; }
+    MetalObs loc_obs_y[16];
+    MetalObs loc_obs_a[16];
+    if (coupled_on) {
+        for (int oi = 0; oi < p.n_obs; oi++) {
+            loc_obs_y[oi] = obs[oi];
+            loc_obs_a[oi] = obs[oi];
+        }
+    }
     int reason = 0, has_fail = 0, has_first = 0;
     float first_limit = 0.0f;
 
@@ -636,8 +689,8 @@ kernel void metal_batch_rollout(
 
     for (int i = 0; i < 320; i++) {
         float s = x[0], l = x[1], v = x[2], e = x[4], k = x[5];
-        float g_mg, g_mc, g_ml, g_mr, g_force;
-        if (coupled_on) clearance_m_coupled(x, p, rX, rY, rTh, rK, loc_obs, p.n_obs, g_mg, g_mc, g_ml, g_mr, g_force);
+        float g_mg, g_mc, g_ml, g_mr, g_force, g_cvar = 0.0f;
+        if (coupled_on) clearance_m_coupled(x, p, rX, rY, rTh, rK, loc_obs_y, loc_obs_a, p.n_obs, g_mg, g_mc, g_ml, g_mr, g_force, g_cvar);
         else clearance_m(x, elapsed, p, rX, rY, rTh, rK, obs, g_mg, g_mc, g_ml, g_mr, g_force);
 
         if (g_mg < mg) { mg = g_mg; o.mg_s = s; o.mg_t = elapsed; o.mg_l = l; o.mg_v = v; }
@@ -710,7 +763,16 @@ kernel void metal_batch_rollout(
             eval_policy_m(s + v * (c_arr[2] + p.tau + p.delay), p.k0, p.M, l_arr, v_knot, p.rg_s0, p.rg_gds, p.rg_n, rg_vcap, tmpV, lim_pol);
         }
 
-        if (coupled_on) t_resp += step_coupled_obs_m(loc_obs, p.n_obs, x, p, rX, rY, rTh, rK, h, elapsed);
+        if (coupled_on) {
+            float sr_y[16], sr_a[16];
+            step_coupled_branch_m(loc_obs_y, p.n_obs, 0.85f, x, p, rX, rY, rTh, rK, h, sr_y);
+            step_coupled_branch_m(loc_obs_a, p.n_obs, 0.05f, x, p, rX, rY, rTh, rK, h, sr_a);
+            float soc_sum = g_cvar;
+            for (int oi = 0; oi < p.n_obs; oi++) {
+                soc_sum += loc_obs_y[oi].w_yield * sr_y[oi] + loc_obs_y[oi].w_assert * sr_a[oi];
+            }
+            t_resp += h * soc_sum / (1.0f + 0.20f * elapsed * elapsed);
+        }
         float u[2], lf_next, lim_val;
         forward_m(x, b, w, lf, h, pre_rem, p.end_s, g_force, p, c_arr, evL, evP_L, evM_L, lim_pol, u, lf_next, lim_val);
         if (!has_first) { has_first = 1; first_limit = lim_val; }

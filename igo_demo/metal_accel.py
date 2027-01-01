@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 from typing import Any, Dict, List, Sequence
 
+from .coupled_game import belief_weights_from_obs
 from .specs import AD_RIGHT_TURN_DIV_L
 
 _DIR = Path(__file__).resolve().parent
@@ -58,8 +59,8 @@ class MetalObs(ctypes.Structure):
         ("s", ctypes.c_float), ("l", ctypes.c_float),
         ("vx", ctypes.c_float), ("vy", ctypes.c_float),
         ("target_l", ctypes.c_float), ("v_des", ctypes.c_float),
-        ("origin_l", ctypes.c_float), ("politeness", ctypes.c_float),
-        ("is_cut_in", ctypes.c_int32), ("pad1", ctypes.c_int32),
+        ("origin_l", ctypes.c_float), ("w_yield", ctypes.c_float),
+        ("w_assert", ctypes.c_float), ("is_cut_in", ctypes.c_int32),
     ]
 
 
@@ -283,7 +284,9 @@ def run_metal_batch_rollout(
         obs_arr[idx].target_l = float(o.get("targetL", o["l"]))
         obs_arr[idx].v_des = float(o.get("vDes", o.get("vx", 0.0)))
         obs_arr[idx].origin_l = float(o.get("originL", o["l"]))
-        obs_arr[idx].politeness = float(o.get("politeness", 0.45))
+        wy_o, wa_o = belief_weights_from_obs(o)
+        obs_arr[idx].w_yield = wy_o
+        obs_arr[idx].w_assert = wa_o
         obs_arr[idx].is_cut_in = 1 if str(o.get("dynMode", "static")) == "cut_in" else 0
 
     rg_buf = (ctypes.c_float * rg["n"])(*rg["vCap"])

@@ -1,8 +1,8 @@
-"""Stage A tests: Multi-Modal Gaussian Mixture IGO (GMM-IGO) homotopy preservation & hysteresis."""
+"""Stage A tests: True Joint (l, v) Soft-EM Multi-Modal Gaussian Mixture IGO (GMM-IGO)."""
 
 import unittest
 
-from igo_demo.gmm_igo import GMMState, GMM_K, classify_homotopy_mode
+from igo_demo.gmm_igo import GMMState, GMM_K, _normalized_component_distance
 from igo_demo.workbench import WorkbenchEngine
 
 
@@ -28,30 +28,79 @@ class TestGmmIgo(unittest.TestCase):
         self.assertEqual(set(upd["validModes"]), {0, 2})
         self.assertAlmostEqual(sum(gmm.weights), 1.0, places=5)
 
+    def test_same_lane_longitudinal_bimodal_emergence(self) -> None:
+        """Soft-EM in joint (l, v) space separates fast-assert vs slow-yield in the SAME lane!"""
+        gmm = GMMState()
+        ml_k, sl_k, mv_k, sv_k, mc_k, sc_k = gmm.extract_window(0, 6, 0.0, False, 1.5)
+        # Place component 0 (fast) and component 1 (yield) in the same center lane with distinct speed regimes
+        ml_k[0] = [0.05] * 6
+        mv_k[0] = [0.94] * 6
+        sl_k[0] = [0.35] * 6
+        sv_k[0] = [0.10] * 6
+        ml_k[1] = [0.00] * 6
+        mv_k[1] = [0.46] * 6
+        sl_k[1] = [0.35] * 6
+        sv_k[1] = [0.10] * 6
+
+        pop = [
+            {"lA": [0.04] * 6, "vA": [0.96] * 6, "cA": list(mc_k[0]), "res": {"valid": True, "branchScore": 10.5}},
+            {"lA": [0.06] * 6, "vA": [0.92] * 6, "cA": list(mc_k[0]), "res": {"valid": True, "branchScore": 10.9}},
+            {"lA": [-0.02] * 6, "vA": [0.44] * 6, "cA": list(mc_k[1]), "res": {"valid": True, "branchScore": 10.8}},
+            {"lA": [0.02] * 6, "vA": [0.48] * 6, "cA": list(mc_k[1]), "res": {"valid": True, "branchScore": 11.1}},
+            {"lA": [0.0] * 6, "vA": [0.70] * 6, "cA": list(mc_k[1]), "res": {"valid": False, "branchScore": 1500.0}},
+        ]
+        upd = gmm.update_from_population(
+            pop, ml_k, sl_k, mv_k, sv_k, mc_k, sc_k,
+            6, 9, 0.72, 0.38, 0.48, 0.30, 1.5, 0.0, lambda d, s: d,
+        )
+        # Both components remain in the center lane, cleanly separated in speed without collapsing to v=0.70
+        self.assertLess(abs(ml_k[0][2]), 0.3)
+        self.assertLess(abs(ml_k[1][2]), 0.3)
+        self.assertGreater(mv_k[0][2] - mv_k[1][2], 0.35)
+        self.assertIn(0, upd["validModes"])
+        self.assertIn(1, upd["validModes"])
+
+    def test_mode_collapse_repulsion_separates_duplicate_components(self) -> None:
+        gmm = GMMState()
+        ml_k, sl_k, mv_k, sv_k, mc_k, sc_k = gmm.extract_window(0, 6, 0.0, False, 1.5)
+        # Force component 0 and component 1 to be identical (collapsed)
+        ml_k[1] = list(ml_k[0])
+        mv_k[1] = list(mv_k[0])
+        pop = [
+            {"lA": list(ml_k[0]), "vA": list(mv_k[0]), "cA": list(mc_k[0]), "res": {"valid": True, "branchScore": 10.0}},
+            {"lA": [-2.2] * 6, "vA": [0.55] * 6, "cA": list(mc_k[2]), "res": {"valid": True, "branchScore": 13.0}},
+        ]
+        gmm.update_from_population(
+            pop, ml_k, sl_k, mv_k, sv_k, mc_k, sc_k,
+            6, 9, 0.72, 0.38, 0.48, 0.30, 1.5, 0.0, lambda d, s: d,
+        )
+        dist01 = _normalized_component_distance(ml_k[0], mv_k[0], ml_k[1], mv_k[1], 6)
+        self.assertGreater(dist01, 0.30)
+
     def test_hysteresis_holds_incumbent_mode_against_small_noise(self) -> None:
         gmm = GMMState()
         gmm.active_mode = 0  # currently locked on Left
         ml_k, sl_k, mv_k, sv_k, mc_k, sc_k = gmm.extract_window(0, 6, 0.0, False, 1.5)
-        # Right mode beats Left by only 0.25 (< hyst_margin=0.85) -> hysteresis MUST hold Mode 0!
+        # Right mode beats Left by only ~2% (< hyst_rel=0.04) -> hysteresis MUST hold Mode 0!
         pop = [
             {"lA": [2.35] * 6, "vA": [0.95] * 6, "cA": list(mc_k[0]), "res": {"valid": True, "branchScore": 12.25}},
             {"lA": [-2.35] * 6, "vA": [0.95] * 6, "cA": list(mc_k[2]), "res": {"valid": True, "branchScore": 12.00}},
         ]
         upd = gmm.update_from_population(
             pop, ml_k, sl_k, mv_k, sv_k, mc_k, sc_k,
-            6, 9, 0.72, 0.38, 0.48, 0.30, 1.5, 0.0, lambda d, s: d, hyst_margin=0.85,
+            6, 9, 0.72, 0.38, 0.48, 0.30, 1.5, 0.0, lambda d, s: d, hyst_rel=0.04,
         )
         self.assertEqual(upd["chosenMode"], 0)
         self.assertTrue(upd["hystHeld"])
 
-        # Right mode beats Left by 2.0 (> hyst_margin=0.85) -> SHOULD switch cleanly to Mode 2!
+        # Right mode beats Left by ~14% (> hyst_rel=0.04) -> SHOULD switch cleanly to Mode 2!
         pop2 = [
             {"lA": [2.35] * 6, "vA": [0.95] * 6, "cA": list(mc_k[0]), "res": {"valid": True, "branchScore": 14.00}},
             {"lA": [-2.35] * 6, "vA": [0.95] * 6, "cA": list(mc_k[2]), "res": {"valid": True, "branchScore": 12.00}},
         ]
         upd2 = gmm.update_from_population(
             pop2, ml_k, sl_k, mv_k, sv_k, mc_k, sc_k,
-            6, 9, 0.72, 0.38, 0.48, 0.30, 1.5, 0.0, lambda d, s: d, hyst_margin=0.85,
+            6, 9, 0.72, 0.38, 0.48, 0.30, 1.5, 0.0, lambda d, s: d, hyst_rel=0.04,
         )
         self.assertEqual(upd2["chosenMode"], 2)
         self.assertFalse(upd2["hystHeld"])
@@ -67,7 +116,9 @@ class TestGmmIgo(unittest.TestCase):
         gmm = st["plan"]["best"]["channels"].get("gmm")
         self.assertIsNotNone(gmm)
         self.assertTrue(gmm["enabled"])
+        self.assertTrue(gmm.get("softEM"))
         self.assertEqual(len(gmm["weights"]), GMM_K)
+        self.assertEqual(len(gmm["modeLabels"]), GMM_K)
         self.assertAlmostEqual(sum(gmm["weights"]), 1.0, delta=0.01)
         self.assertLessEqual(gmm["switches"], 6, "Hysteresis should keep mode switches low")
 

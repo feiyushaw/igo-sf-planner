@@ -1148,11 +1148,33 @@
       ctx.fillText('Agent', px, py + pxPerM * 1.0 + 9); ctx.restore();
     }
 
-    // Route-1: Published Interactive Agent Expected Trajectory + Conflict Window Highlight
+    // Route-1 + Belief-Space: Published Interactive Agent Modal Branches & Expected Trajectory
     if (viewCtx.interactiveAgents && viewCtx.interactiveAgents.length) {
       for (const ag of viewCtx.interactiveAgents) {
         const expPts = ag.expectedStates || [];
         const tg = ag.tGrid || [];
+        const mPaths = ag.modalPaths || [];
+        const mWeights = ag.modeWeights || [];
+        if (mPaths.length >= 2) {
+          ctx.save();
+          ctx.setLineDash([4, 3]);
+          for (let mi = 0; mi < mPaths.length; mi++) {
+            const mp = mPaths[mi];
+            if (!mp || mp.length < 2) continue;
+            const wm = mWeights[mi] ?? 0.5;
+            if (wm < 0.05) continue;
+            const colRgb = mi === 0 ? '14, 165, 233' : '217, 119, 6';
+            ctx.strokeStyle = `rgba(${colRgb}, ${(0.28 + 0.45 * wm).toFixed(2)})`;
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            for (let i = 0; i < mp.length; i++) {
+              const [ax, ay] = f2s(mp[i][0], mp[i][1]);
+              if (i === 0) ctx.moveTo(ax, ay); else ctx.lineTo(ax, ay);
+            }
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
         if (expPts.length > 1) {
           ctx.save();
           ctx.strokeStyle = '#0891b2';
@@ -2444,15 +2466,17 @@
     const gmm = viewCtx.plan?.best?.channels?.gmm;
     if (gmm && gmm.enabled) {
       const wTxt = (gmm.weights || []).map((w) => `${Math.round(w * 100)}%`).join('/');
-      lines.push(`GMM三模态 · 锁定=${gmm.activeLabel} 权重[左/中/右]=${wTxt} · 切换=${gmm.switches}${gmm.hysteresisHeld ? ' (迟滞保持)' : ''}`);
+      const lblTxt = (gmm.modeLabels || ['左', '中', '右']).join('/');
+      const entTxt = gmm.avgEntropy != null ? ` H=${gmm.avgEntropy.toFixed(2)}` : '';
+      lines.push(`GMM(${gmm.softEM ? '联合l-v软EM' : '三模态'}) · 锁定=${gmm.activeLabel} [${lblTxt}]=${wTxt}${entTxt} · 切换=${gmm.switches}${gmm.hysteresisHeld ? ' (迟滞保持)' : ''}`);
     }
     if (viewCtx.interactiveAgents?.length) {
       const ags = viewCtx.interactiveAgents;
       const ag0 = ags[0];
       const cwTxt = ag0.conflictWindow ? `[${ag0.conflictWindow[0].toFixed(1)}, ${ag0.conflictWindow[1].toFixed(1)}]s` : '无冲突';
       const resTxt = ag0.predResidual != null ? `${ag0.predResidual.toFixed(2)}m` : '--';
-      const agBrief = ags.slice(0, 3).map((a) => `#${a.agentId}:${a.intentLabel || a.role}(p=${Math.round((a.politeness ?? a.yieldProb ?? 0.5) * 100)}%,gap=${(a.minObbGap ?? 0).toFixed(1)}m)`).join(' · ');
-      lines.push(`路线1/博弈 · ${agBrief}`);
+      const agBrief = ags.slice(0, 3).map((a) => `#${a.agentId}:${a.intentLabel || a.role}(Y${Math.round((a.wYield ?? a.yieldProb ?? 0.5) * 100)}%/A${Math.round((a.wAssert ?? (1 - (a.yieldProb ?? 0.5))) * 100)}%,gap=${(a.minObbGap ?? 0).toFixed(1)}m)`).join(' · ');
+      lines.push(`路线1/信念空间博弈 · ${agBrief}`);
       lines.push(`交互指标 · 冲突窗=${cwTxt} · J_inter=${(ag0.interactionCost ?? 0).toFixed(2)} · 预测残差=${resTxt}`);
     } else {
       lines.push(`路线1 · 单车模式 · 帧快照已冻结 (${(viewCtx.obstacles || []).length} 障碍 · 支持 t×τ 双轴回看)`);

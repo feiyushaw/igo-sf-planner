@@ -660,6 +660,7 @@ class WorkbenchEngine:
         l_ego = float(self.rt["s"][1])
         v_ego = float(self.rt["s"][2])
         coupled_sim = get_igo_game_mode(self.params) == 1 or self.ad_obs_state["mode"] == "game_multi_cutin"
+        snap_obs = [(float(o["s"]), float(o["l"]), float(o.get("vx", 0.0)), float(o.get("len", 4.3))) for o in obs_list]
         for idx, o in enumerate(obs_list):
             dyn_mode = str(o.get("dynMode", "static"))
             v_des = float(o.get("vDes", o.get("vx", 0.0)))
@@ -670,20 +671,13 @@ class WorkbenchEngine:
             l_o = float(o["l"])
             if coupled_sim:
                 true_pol = float(o.get("truePoliteness", 0.45))
+                others = [snap_obs[j] for j in range(len(obs_list)) if j != idx]
                 s_next, l_next, vx_next, vy, _, _ = step_coupled_follower(
                     s_o, l_o, vx, v_des,
                     float(o.get("originL", l_o)), float(o.get("targetL", l_o)),
                     dyn_mode == "cut_in", true_pol, s_ego, l_ego, v_ego, dt,
+                    other_agents=others, len_o=float(o.get("len", 4.3)),
                 )
-                # Keep obstacle-to-obstacle safety spacing as well
-                for j, o2 in enumerate(obs_list):
-                    if j == idx:
-                        continue
-                    if abs(float(o2["l"]) - l_o) < 1.65:
-                        ds = float(o2["s"]) - s_o - 0.5 * (float(o["len"]) + float(o2["len"]))
-                        if 0.0 < ds < 16.0 and vx_next > float(o2.get("vx", 0.0)):
-                            vx_next = max(0.0, vx_next - 4.0 * dt)
-                            s_next = s_o + vx_next * dt
                 o["s"], o["l"], o["vx"], o["vy"] = s_next, l_next, vx_next, vy
                 o["yawDeg"] = clamp(math.degrees(math.atan2(vy, max(2.5, vx_next))), -16.0, 16.0) if abs(vy) > 1e-3 else 0.0
                 continue

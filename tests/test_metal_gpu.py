@@ -28,7 +28,7 @@ class TestMetalGpuBackend(unittest.TestCase):
     def test_metal_vs_cpu_c_parity_when_gpu_available(self) -> None:
         if not metal_accel.is_metal_available():
             self.skipTest("Metal GPU device not exposed inside sandbox")
-        for preset_idx in (0, 2, 33):
+        for preset_idx in (0, 2, 33, 36):
             eng = WorkbenchEngine(preset_index=preset_idx)
             eng.set_param("igo_terminal_mode", 2)
             eng.step_many(20)

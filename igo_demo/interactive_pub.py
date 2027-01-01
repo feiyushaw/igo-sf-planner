@@ -16,7 +16,14 @@ from dataclasses import dataclass, field
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .coupled_game import get_igo_game_mode, step_coupled_follower
+from .coupled_game import (
+    BELIEF_BRANCH_MIN_W,
+    POL_ASSERT,
+    POL_YIELD,
+    belief_weights_from_obs,
+    get_igo_game_mode,
+    step_coupled_follower,
+)
 from .geometry import exact_obb_sat_gap_world, vehicle_box
 from .pair import RESPONSE_MODES, peer_at, response_bank, step_responses
 from .prng import clamp
@@ -593,6 +600,8 @@ def _publish_dynamic_obstacles(
 
     out_list: List[Dict[str, Any]] = []
     ego_s0 = float(ego_X[0][0])
+    # Collect active dynamic obstacles for synchronized belief-space publishing
+    dyn_entries: List[Dict[str, Any]] = []
     for o in obs_list:
         vx = float(o.get("vx", 0.0))
         vy = float(o.get("vy", 0.0))
@@ -602,88 +611,160 @@ def _publish_dynamic_obstacles(
         s0 = float(o["s"])
         if s0 < ego_s0 - 15.0 or s0 > ego_s0 + 110.0:
             continue
+        dyn_entries.append(o)
+
+    if not dyn_entries:
+        return []
+
+    n_dyn = len(dyn_entries)
+    # Initialize per-agent Yield (p=0.85) and Assert (p=0.05) belief-space branch states
+    st_y = [[float(o["s"]), float(o["l"]), float(o.get("vx", 0.0)), float(o.get("vy", 0.0))] for o in dyn_entries]
+    st_a = [[float(o["s"]), float(o["l"]), float(o.get("vx", 0.0)), float(o.get("vy", 0.0))] for o in dyn_entries]
+    w_pairs = [belief_weights_from_obs(o) for o in dyn_entries]
+    exp_trajs: List[List[List[float]]] = [[] for _ in range(n_dyn)]
+    y_trajs: List[List[List[float]]] = [[] for _ in range(n_dyn)]
+    a_trajs: List[List[List[float]]] = [[] for _ in range(n_dyn)]
+    ff_trajs: List[List[List[float]]] = [[] for _ in range(n_dyn)]
+    min_gaps: List[float] = [float("inf")] * n_dyn
+    cw_taus: List[List[float]] = [[] for _ in range(n_dyn)]
+    soc_costs: List[float] = [0.0] * n_dyn
+
+    prev_tau = 0.0
+    for idx_t, tau in enumerate(t_grid):
+        dt_step = max(0.0, tau - prev_tau)
+        ego_st = interpolate_traj_at_tau(ego_X, ego_t_grid, tau)
+        if coupled_game and idx_t > 0 and dt_step > 1e-6 and ego_st is not None:
+            snap_y = [(st_y[j][0], st_y[j][1], st_y[j][2], float(dyn_entries[j].get("len", 4.6))) for j in range(n_dyn)]
+            snap_a = [(st_a[j][0], st_a[j][1], st_a[j][2], float(dyn_entries[j].get("len", 4.6))) for j in range(n_dyn)]
+            for idx_d, o in enumerate(dyn_entries):
+                v_des = float(o.get("vDes", o.get("vx", 0.0)))
+                origin_l = float(o.get("originL", o["l"]))
+                target_l = float(o.get("targetL", o["l"]))
+                is_ci = str(o.get("dynMode", "static")) == "cut_in"
+                len_o = float(o.get("len", 4.6))
+                oth_y = [snap_y[j] for j in range(n_dyn) if j != idx_d]
+                oth_a = [snap_a[j] for j in range(n_dyn) if j != idx_d]
+                sy, ly, vxy, vyy, _, sry = step_coupled_follower(
+                    snap_y[idx_d][0], snap_y[idx_d][1], snap_y[idx_d][2], v_des, origin_l, target_l,
+                    is_ci, POL_YIELD, float(ego_st[0]), float(ego_st[1]), float(ego_st[2]), dt_step,
+                    other_agents=oth_y, len_o=len_o,
+                )
+                sa, la, vxa, vya, _, sra = step_coupled_follower(
+                    snap_a[idx_d][0], snap_a[idx_d][1], snap_a[idx_d][2], v_des, origin_l, target_l,
+                    is_ci, POL_ASSERT, float(ego_st[0]), float(ego_st[1]), float(ego_st[2]), dt_step,
+                    other_agents=oth_a, len_o=len_o,
+                )
+                st_y[idx_d] = [sy, ly, vxy, vyy]
+                st_a[idx_d] = [sa, la, vxa, vya]
+                wy, wa = w_pairs[idx_d]
+                soc_costs[idx_d] += dt_step * (wy * sry + wa * sra) / (1.0 + 0.2 * tau * tau)
+
+        ex = ey = eyaw = 0.0
+        if ego_st is not None:
+            ex, ey, eyaw = _ego_world_pose(ego_st, ego_road)
+
+        for idx_d, o in enumerate(dyn_entries):
+            s0 = float(o["s"])
+            l0 = float(o["l"])
+            vx0 = float(o.get("vx", 0.0))
+            vy0 = float(o.get("vy", 0.0))
+            v_des = float(o.get("vDes", vx0))
+            target_l = float(o.get("targetL", l0))
+            wy, wa = w_pairs[idx_d]
+
+            if coupled_game:
+                sy, ly, vxy, vyy = st_y[idx_d]
+                sa, la, vxa, vya = st_a[idx_d]
+                yaw_y = clamp(math.atan2(vyy, max(2.5, vxy)), -0.32, 0.32) if abs(vyy) > 1e-4 else 0.0
+                yaw_a = clamp(math.atan2(vya, max(2.5, vxa)), -0.32, 0.32) if abs(vya) > 1e-4 else 0.0
+                y_trajs[idx_d].append([sy, ly, vxy, yaw_y])
+                a_trajs[idx_d].append([sa, la, vxa, yaw_a])
+                st_o = wy * sy + wa * sa
+                lt_o = wy * ly + wa * la
+                v_o = wy * vxy + wa * vxa
+                yaw_rel = wy * yaw_y + wa * yaw_a
+                exp_trajs[idx_d].append([st_o, lt_o, v_o, 0.0, yaw_rel])
+            else:
+                st_o = s0 + vx0 * tau
+                lt_o = l0 + (clamp(target_l - l0, -abs(vy0) * tau, abs(vy0) * tau) if abs(vy0) > 1e-4 else 0.0)
+                v_o = vx0
+                yaw_rel = clamp(math.atan2(vy0, max(2.5, vx0)), -0.32, 0.32) if (abs(vy0) > 1e-4 and abs(target_l - lt_o) > 0.05) else math.radians(float(o.get("yawDeg", 0.0)))
+                exp_trajs[idx_d].append([st_o, lt_o, v_o, 0.0, yaw_rel])
+            ff_trajs[idx_d].append([s0 + v_des * tau, l0, v_des, 0.0, 0.0])
+
+            if ego_st is not None:
+                o_len = float(o.get("len", 4.6))
+                o_wid = float(o.get("wid", 1.95))
+                r_b = math.hypot(o_len * 0.5, o_wid * 0.5)
+
+                def _gap_at(s_q: float, l_q: float, yaw_q: float) -> float:
+                    if ego_road is not None and hasattr(ego_road, "frenet_to_world"):
+                        owx, owy, oyaw, _, _ = ego_road.frenet_to_world(s_q, l_q, yaw_q)
+                    else:
+                        owx, owy, oyaw = s_q, l_q, yaw_q
+                    return exact_obb_sat_gap_world(ex, ey, eyaw, {
+                        "wx": owx, "wy": owy, "bx": math.cos(oyaw), "by": math.sin(oyaw),
+                        "len": o_len, "wid": o_wid, "rBound": r_b,
+                    })
+
+                if coupled_game:
+                    g_eff = float("inf")
+                    if wy >= BELIEF_BRANCH_MIN_W:
+                        g_eff = min(g_eff, _gap_at(st_y[idx_d][0], st_y[idx_d][1], y_trajs[idx_d][-1][3]))
+                    if wa >= BELIEF_BRANCH_MIN_W:
+                        g_eff = min(g_eff, _gap_at(st_a[idx_d][0], st_a[idx_d][1], a_trajs[idx_d][-1][3]))
+                    g = g_eff
+                else:
+                    g = _gap_at(st_o, lt_o, yaw_rel)
+
+                if g < min_gaps[idx_d]:
+                    min_gaps[idx_d] = g
+                if g < CONFLICT_GAP_THRESHOLD:
+                    cw_taus[idx_d].append(tau)
+        prev_tau = tau
+
+    for idx_d, o in enumerate(dyn_entries):
+        s0 = float(o["s"])
         l0 = float(o["l"])
-        v_des = float(o.get("vDes", vx))
-        origin_l = float(o.get("originL", l0))
-        target_l = float(o.get("targetL", l0))
+        vx0 = float(o.get("vx", 0.0))
+        dyn_mode = str(o.get("dynMode", "static"))
         politeness = float(o.get("politeness", 0.45))
         intent_label = str(o.get("intentLabel", "中性"))
         intent_probs = o.get("intentProbs")
+        wy, wa = w_pairs[idx_d]
         aid = 100 + int(o.get("id", 0))
-        expected_states: List[List[float]] = []
-        free_flow_states: List[List[float]] = []
-        min_obb_gap = float("inf")
-        conflict_taus: List[float] = []
-        soc_cost = 0.0
-
-        sc, lc, vxc, vyc = s0, l0, vx, vy
-        prev_tau = 0.0
-        for idx_t, tau in enumerate(t_grid):
-            dt_step = max(0.0, tau - prev_tau)
-            ego_st = interpolate_traj_at_tau(ego_X, ego_t_grid, tau)
-            if coupled_game and idx_t > 0 and dt_step > 1e-6 and ego_st is not None:
-                sc, lc, vxc, vyc, _, sr = step_coupled_follower(
-                    sc, lc, vxc, v_des, origin_l, target_l,
-                    dyn_mode == "cut_in", politeness,
-                    float(ego_st[0]), float(ego_st[1]), float(ego_st[2]), dt_step,
-                )
-                soc_cost += dt_step * sr / (1.0 + 0.2 * tau * tau)
-                st_o, lt_o, v_o = sc, lc, vxc
-                yaw_rel = clamp(math.atan2(vyc, max(2.5, vxc)), -0.32, 0.32) if abs(vyc) > 1e-4 else 0.0
-            else:
-                st_o = s0 + vx * tau
-                lt_o = l0
-                if abs(vy) > 1e-4:
-                    dl_max = abs(vy) * tau
-                    lt_o = l0 + clamp(target_l - l0, -dl_max, dl_max)
-                v_o = vx
-                yaw_rel = clamp(math.atan2(vy, max(2.5, vx)), -0.32, 0.32) if (abs(vy) > 1e-4 and abs(target_l - lt_o) > 0.05) else math.radians(float(o.get("yawDeg", 0.0)))
-            prev_tau = tau
-
-            expected_states.append([st_o, lt_o, v_o, 0.0, yaw_rel])
-            free_flow_states.append([s0 + v_des * tau, l0, v_des, 0.0, 0.0])
-
-            if ego_st is not None:
-                ex, ey, eyaw = _ego_world_pose(ego_st, ego_road)
-                if ego_road is not None and hasattr(ego_road, "frenet_to_world"):
-                    owx, owy, oyaw, _, _ = ego_road.frenet_to_world(st_o, lt_o, yaw_rel)
-                else:
-                    owx, owy, oyaw = st_o, lt_o, yaw_rel
-                obox = {
-                    "wx": owx, "wy": owy,
-                    "bx": math.cos(oyaw), "by": math.sin(oyaw),
-                    "len": float(o.get("len", 4.6)), "wid": float(o.get("wid", 1.95)),
-                    "rBound": math.hypot(float(o.get("len", 4.6)) * 0.5, float(o.get("wid", 1.95)) * 0.5),
-                }
-                g = exact_obb_sat_gap_world(ex, ey, eyaw, obox)
-                if g < min_obb_gap:
-                    min_obb_gap = g
-                if g < CONFLICT_GAP_THRESHOLD:
-                    conflict_taus.append(tau)
-
-        conflict_window = (conflict_taus[0], conflict_taus[-1]) if conflict_taus else None
+        conflict_window = (cw_taus[idx_d][0], cw_taus[idx_d][-1]) if cw_taus[idx_d] else None
         prev_item = prev_by_id.get(aid)
         pred_res = _compute_pred_residual(s0, l0, [prev_item], dt_since_prev) if prev_item is not None else None
-        role_str = "yield" if politeness >= 0.55 else ("assert" if (dyn_mode == "cut_in" and politeness <= 0.30) else "neutral")
+        role_str = "yield" if wy >= 0.62 else ("assert" if wa >= 0.62 else "uncertain")
+        modal_paths = [y_trajs[idx_d], a_trajs[idx_d]] if coupled_game else [exp_trajs[idx_d]]
+        mode_weights = [round(wy, 4), round(wa, 4)] if coupled_game else (list(intent_probs) if intent_probs else [1.0])
+        mode_labels = (
+            [f"礼让分支 (p=0.85, w={wy:.2f})", f"激进分支 (p=0.05, w={wa:.2f})"]
+            if coupled_game
+            else [f"Dynamic {dyn_mode} ({intent_label}, p={politeness:.2f})"]
+        )
         out = AgentTrajectoryOut(
             agent_id=aid,
             role=role_str,
-            yield_prob=politeness,
+            yield_prob=wy,
             t_grid=t_grid,
-            expected_states=expected_states,
-            mode_weights=list(intent_probs) if intent_probs else [1.0],
-            modal_paths=[expected_states],
-            min_obb_gap=min_obb_gap if math.isfinite(min_obb_gap) else 99.0,
+            expected_states=exp_trajs[idx_d],
+            mode_weights=mode_weights,
+            modal_paths=modal_paths,
+            min_obb_gap=min_gaps[idx_d] if math.isfinite(min_gaps[idx_d]) else 99.0,
             conflict_window=conflict_window,
-            interaction_cost=soc_cost,
-            mode_labels=[f"{'Coupled' if coupled_game else 'Dynamic'} {dyn_mode} ({intent_label}, p={politeness:.2f})"],
-            free_flow_states=free_flow_states,
+            interaction_cost=soc_costs[idx_d],
+            mode_labels=mode_labels,
+            free_flow_states=ff_trajs[idx_d],
             pred_residual=pred_res,
             mode=f"{'coupled' if coupled_game else 'dynamic'}_{dyn_mode}",
-            current_state=[s0, l0, vx, 0.0, math.radians(float(o.get("yawDeg", 0.0)))],
+            current_state=[s0, l0, vx0, 0.0, math.radians(float(o.get("yawDeg", 0.0)))],
         )
         d_out = out.to_dict()
         d_out["politeness"] = round(politeness, 3)
+        d_out["wYield"] = round(wy, 3)
+        d_out["wAssert"] = round(wa, 3)
         d_out["intentLabel"] = intent_label
         if intent_probs:
             d_out["intentProbs"] = [round(float(x), 3) for x in intent_probs]

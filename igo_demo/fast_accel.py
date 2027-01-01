@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 from typing import Any, Dict, List, Optional, Sequence
 
+from .coupled_game import belief_weights_from_obs
 from .specs import AD_RIGHT_TURN_DIV_L, SAMPLE_SPEC
 
 _DIR = Path(__file__).resolve().parent
@@ -49,6 +50,7 @@ class ObsC(ctypes.Structure):
         ("s", ctypes.c_double), ("l", ctypes.c_double),
         ("vx", ctypes.c_double), ("vy", ctypes.c_double), ("target_l", ctypes.c_double),
         ("v_des", ctypes.c_double), ("origin_l", ctypes.c_double), ("politeness", ctypes.c_double),
+        ("w_yield", ctypes.c_double), ("w_assert", ctypes.c_double),
         ("is_cut_in", ctypes.c_int),
     ]
 
@@ -385,6 +387,9 @@ def _pack_common_c(
         obs_arr[idx].v_des = float(o.get("vDes", o.get("vx", 0.0)))
         obs_arr[idx].origin_l = float(o.get("originL", o["l"]))
         obs_arr[idx].politeness = float(o.get("politeness", 0.45))
+        wy_o, wa_o = belief_weights_from_obs(o)
+        obs_arr[idx].w_yield = wy_o
+        obs_arr[idx].w_assert = wa_o
         obs_arr[idx].is_cut_in = 1 if str(o.get("dynMode", "static")) == "cut_in" else 0
 
     pc = PeerC()
