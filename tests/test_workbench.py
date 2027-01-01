@@ -11,7 +11,7 @@ from igo_demo.workbench_server import WorkbenchServerState, dispatch_request
 class TestWorkbenchParity(unittest.TestCase):
     def test_metadata_counts(self) -> None:
         self.assertEqual(len(CONTROLLERS), 4)
-        self.assertEqual(len(ALL_PRESETS), 33)
+        self.assertEqual(len(ALL_PRESETS), 35)
         self.assertEqual(len(PARAMS_DEF), 72)
 
     def test_all_four_controllers(self) -> None:
@@ -114,7 +114,7 @@ class TestWorkbenchParity(unittest.TestCase):
         self.assertIn("切回 Python 增强版", orig_html)
 
         init_data = json.loads(get_raw("/api/init").decode("utf-8"))
-        self.assertEqual(len(init_data["presets"]), 33)
+        self.assertEqual(len(init_data["presets"]), 35)
         self.assertEqual(len(init_data["controllers"]), 4)
         self.assertEqual(len(init_data["paramsDef"]), 72)
         seq0 = init_data["recs"][-1]["seq"]

@@ -204,6 +204,7 @@ static inline void road_f2w_c(const RoadC *rd, double s, double l, double e, dou
 
 typedef struct {
     double wx, wy, bx, by, len, wid, s, l;
+    double vx, vy, target_l;
 } ObsC;
 
 static inline double obb_gap_c(double rx, double ry, double yaw, const ObsC *o) {
@@ -573,12 +574,29 @@ static void clearance_c(
     int has_obs = 0;
 
     for (int i = 0; i < n_obs; i++) {
-        double d = obb_gap_c(rx, ry, yaw, &obs[i]);
+        ObsC oi = obs[i];
+        if (elapsed > 1e-6 && (fabs(oi.vx) > 1e-4 || fabs(oi.vy) > 1e-4)) {
+            double st_o = oi.s + oi.vx * elapsed;
+            double lt_o = oi.l;
+            if (fabs(oi.vy) > 1e-4) {
+                double dl_max = fabs(oi.vy) * elapsed;
+                double dl_rem = oi.target_l - oi.l;
+                lt_o = oi.l + clamp_d(dl_rem, -dl_max, dl_max);
+            }
+            double owx, owy, oyaw;
+            double o_yaw_rel = (fabs(oi.vy) > 1e-4 && fabs(oi.target_l - lt_o) > 0.05)
+                ? clamp_d(atan2(oi.vy, oi.vx > 2.5 ? oi.vx : 2.5), -0.32, 0.32)
+                : 0.0;
+            road_f2w_c(rd, st_o, lt_o, o_yaw_rel, &owx, &owy, &oyaw);
+            oi.wx = owx; oi.wy = owy; oi.bx = cos(oyaw); oi.by = sin(oyaw);
+            oi.s = st_o; oi.l = lt_o;
+        }
+        double d = obb_gap_c(rx, ry, yaw, &oi);
         if (d < mg) {
-            mg = d; obs_l = obs[i].l; obs_s = obs[i].s; has_obs = 1;
+            mg = d; obs_l = oi.l; obs_s = oi.s; has_obs = 1;
         }
         if (d > 2.2) continue;
-        force += obs_feedback_c(&obs[i], l, rx, ry, c, sn, v, k, hard, obs_span, delay);
+        force += obs_feedback_c(&oi, l, rx, ry, c, sn, v, k, hard, obs_span, delay);
     }
 
     double t_act = elapsed + act_delay;
@@ -601,7 +619,7 @@ static void clearance_c(
                 g = far;
             } else {
                 double cb = cos(b->e), sb = sin(b->e);
-                ObsC vb = { b->s + COM_OFF * cb, b->l + COM_OFF * sb, cb, sb, VEH_LEN, VEH_WID, b->s, b->l };
+                ObsC vb = { b->s + COM_OFF * cb, b->l + COM_OFF * sb, cb, sb, VEH_LEN, VEH_WID, b->s, b->l, 0.0, 0.0, b->l };
                 g = obb_gap_c(rx, ry, yaw, &vb);
             }
             double d = 1.15 - g; if (d < 0.0) d = 0.0;
@@ -622,7 +640,7 @@ static void clearance_c(
         double move = peer->move;
         if (move < 1.0 && j_gap < 2.2) {
             double cp = cos(peer->y[4]), sp = sin(peer->y[4]);
-            ObsC op = { ps + COM_OFF * cp, pl + COM_OFF * sp, cp, sp, VEH_LEN, VEH_WID, ps, pl };
+            ObsC op = { ps + COM_OFF * cp, pl + COM_OFF * sp, cp, sp, VEH_LEN, VEH_WID, ps, pl, 0.0, 0.0, pl };
             force += (1.0 - move) * smooth_range_d(2.2 - j_gap, 0.0, 0.4) * obs_feedback_c(&op, l, rx, ry, c, sn, v, k, hard, obs_span, delay);
         }
         double burden = peer->first ? 0.025 : (0.60 - 0.20 * peer->own);

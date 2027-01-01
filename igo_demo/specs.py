@@ -379,11 +379,25 @@ def _build_all_33_presets() -> List[Dict[str, Any]]:
             "peer_s": 235.9 - 134.7, "peer_v": 2.5, "sight_dist": 55, "nav_s": 120, "nav_right": 1, "nav_exit": 1,
         },
     })
+    # #33 dyn_cutin (Phase 3: Multi-dynamic cut-in + cruise traffic)
+    presets.append({
+        "name": "多车动态切入·交互避障",
+        "sub": "左道 6.5m/s 车切入中道 + 前方 8.0m/s 巡航车 · ST 时空博弈",
+        "ctrl": "multi_sat_fwd", "obsMode": "dyn_cutin", "roadType": "straight",
+        "p": {**base_p, "sight_dist": 58, "v_cruise": 11.0, "v_0": 11.0, "igo_terminal_mode": 2},
+    })
+    # #34 dyn_convoy (Phase 3: Multi-dynamic slow truck convoy weaving)
+    presets.append({
+        "name": "慢车队列·动态穿行",
+        "sub": "中道/左道多台 4.5–5.8m/s 动态慢车交错 · 动态预测+残差闭环",
+        "ctrl": "multi_sat_fwd", "obsMode": "dyn_convoy", "roadType": "straight",
+        "p": {**base_p, "sight_dist": 60, "v_cruise": 12.0, "v_0": 12.0, "igo_terminal_mode": 2},
+    })
 
     for pr in presets:
         pr["p"].setdefault("s_0", 0)
         pr["p"].setdefault("a_0", 0)
-    for pr in presets[15:]:
+    for pr in presets[15:33]:
         pr["p"].update({"nav_gap": 160, "nav_exit": 2 if pr["obsMode"] == "local_second" else 1})
     for idx, pr in enumerate(presets):
         pr["index"] = idx

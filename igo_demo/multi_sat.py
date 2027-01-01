@@ -378,15 +378,29 @@ class MultiSatSolver:
         c, sn = math.cos(yaw), math.sin(yaw)
         m = env["m"]
         for o in env["obs"]:
-            d = exact_obb_sat_gap_world(rx, ry, yaw, o)
+            ovx = float(o.get("vx", 0.0))
+            ovy = float(o.get("vy", 0.0))
+            if elapsed > 1e-6 and (abs(ovx) > 1e-4 or abs(ovy) > 1e-4):
+                st_o = float(o["s"]) + ovx * elapsed
+                lt_o = float(o["l"])
+                tl_o = float(o.get("targetL", lt_o))
+                if abs(ovy) > 1e-4:
+                    dl_max = abs(ovy) * elapsed
+                    lt_o = lt_o + clamp(tl_o - lt_o, -dl_max, dl_max)
+                o_yaw_rel = clamp(math.atan2(ovy, max(2.5, ovx)), -0.32, 0.32) if (abs(ovy) > 1e-4 and abs(tl_o - lt_o) > 0.05) else 0.0
+                owx, owy, oyaw, _, _ = road.frenet_to_world(st_o, lt_o, o_yaw_rel)
+                oi = {**o, "wx": owx, "wy": owy, "bx": math.cos(oyaw), "by": math.sin(oyaw), "s": st_o, "l": lt_o}
+            else:
+                oi = o
+            d = exact_obb_sat_gap_world(rx, ry, yaw, oi)
             if d < mg:
-                mg, obs_l, obs_s, obs_is_peer = d, o["l"], o["s"], False
+                mg, obs_l, obs_s, obs_is_peer = d, oi["l"], oi["s"], False
             if d > 2.2:
                 continue
             if env.get("predictNoise") and not env.get("brake"):
-                dur = (2.0 * o["aabbS"] + P_FRONT + R_REAR) / max(1.0, v)
-                noise_gap = min(noise_gap, d - forecast_reserve(o, elapsed, dur))
-            force += self.obstacle_feedback(o, l, rx, ry, c, sn, v, k, m)
+                dur = (2.0 * oi["aabbS"] + P_FRONT + R_REAR) / max(1.0, v)
+                noise_gap = min(noise_gap, d - forecast_reserve(oi, elapsed, dur))
+            force += self.obstacle_feedback(oi, l, rx, ry, c, sn, v, k, m)
 
         t_act = elapsed + float(env["p"].get("act_delay_ms", 0.0)) * 0.001
         peer_box = None
@@ -1712,6 +1726,15 @@ class MultiSatSolver:
                 ml[i], sl[i], mv[i], sv[i] = self.muL[kk], max(0.16, self.sigL[kk]), self.muV[kk], max(0.05, self.sigV[kk])
             if env_changed:
                 sl[i], sv[i] = max(sl[i], 0.95), max(sv[i], 0.24)
+        inter_fb = memo.get("interactiveFeedback") or {}
+        pred_res_fb = float(inter_fb.get("predResidual") or 0.0)
+        cw_fb = inter_fb.get("conflictWindow")
+        residual_expanded = False
+        if pred_res_fb > 0.35:
+            residual_expanded = True
+            for i in range(M):
+                sl[i] = max(sl[i], 1.15)
+                sv[i] = max(sv[i], 0.28)
         if env_changed:
             for d in range(C_DIM):
                 sc[d] = max(sc[d], C_SIG0[d] * 0.85)
@@ -1845,6 +1868,17 @@ class MultiSatSolver:
             search_rounds += 1
             pop: List[Dict[str, Any]] = [elite]
             pending: List[Dict[str, Any]] = []
+            if it == 0 and cw_fb and len(cw_fb) == 2 and float(cw_fb[0]) < 4.0:
+                cw_t0, cw_t1 = float(cw_fb[0]), float(cw_fb[1])
+                s_cw_end = start + max(1.0, x[2]) * cw_t1 + 8.0
+                # Yield-window seed: decelerate smoothly before conflict window
+                va_yield = [clamp(0.58, V_LO, 1.0) if (k0 + i) * KNOT_DS <= s_cw_end else mv[i] for i in range(M)]
+                pending.append({"lA": list(ml), "vA": va_yield, "cA": list(mc)})
+                # Beat-window assertive seed: keep full speed + slight lateral buffer
+                lat_nudge = 0.35 if x[1] >= 0.0 else -0.35
+                la_beat = [clamp(ml[i] + lat_nudge, L_LO, L_HI) for i in range(M)]
+                va_beat = [1.0 if (k0 + i) * KNOT_DS <= s_cw_end else mv[i] for i in range(M)]
+                pending.append({"lA": la_beat, "vA": va_beat, "cA": list(mc)})
             if it == 0 and peer and peer.get("weights"):
                 for dv in (0.0, -1.2, -3.8):
                     va = [clamp((x[2] + dv) / p["v_cruise"], V_LO, 1.0) if (k0 + i) * KNOT_DS <= start + 2.0 * x[2] + KNOT_DS else mv[i] for i in range(M)]
@@ -2215,6 +2249,8 @@ class MultiSatSolver:
             "routeFrame": frame_route, "guidanceFrame": frame_guidance,
             "decision": decision, "searchBudget": n_iters, "searchRounds": search_rounds,
             "mfFrames": 1 + len(active_anchors), "nModes": n_valid_modes,
+            "residualExpanded": residual_expanded,
+            "predResidual": round(pred_res_fb, 3),
         }
 
         vis_cloud = [c for c in fan_samples if c and c is not best and c.get("X") and len(c["X"]) > 1]

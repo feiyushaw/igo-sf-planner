@@ -174,12 +174,27 @@ class WorkbenchEngine:
         ]
 
     # ---- Obstacles ----
-    def add_obstacle(self, s: float, l: float, yaw_deg: float, length: float, wid: float, kind: str = "custom") -> Dict[str, Any]:
+    def add_obstacle(
+        self,
+        s: float,
+        l: float,
+        yaw_deg: float,
+        length: float,
+        wid: float,
+        kind: str = "custom",
+        vx: float = 0.0,
+        target_l: Optional[float] = None,
+        dyn_mode: str = "static",
+    ) -> Dict[str, Any]:
         o = {
             "id": self.ad_obs_state["nextId"],
             "noiseIndex": self.ad_obs_state["noiseIndex"],
             "s": float(s), "l": float(l), "yawDeg": float(yaw_deg),
             "len": float(length), "wid": float(wid), "kind": kind,
+            "vx": float(vx), "vy": 0.0,
+            "vDes": float(vx),
+            "targetL": float(l if target_l is None else target_l),
+            "dynMode": str(dyn_mode),
             "passed": False, "collided": False,
         }
         self.ad_obs_state["nextId"] += 1
@@ -189,6 +204,16 @@ class WorkbenchEngine:
         if self.pair:
             self.pair["memo"]["dirty"] = True
         return o
+
+    def add_dynamic_cutin_car(self) -> Dict[str, Any]:
+        s_pos = self.rt["s"][0]
+        l_ego = self.rt["s"][1]
+        from_l = 2.45 if l_ego < 1.2 else 0.0
+        to_l = 0.0 if from_l > 1.2 else 2.45
+        return self.add_obstacle(
+            s_pos + 24.0, from_l, 0.0, 4.5, 1.90, "car",
+            vx=6.5, target_l=to_l, dyn_mode="cut_in",
+        )
 
     def spawn_random_obstacle(self, base_s: Optional[float] = None) -> Dict[str, Any]:
         r = self.ad_obs_state["rng"]
@@ -360,6 +385,19 @@ class WorkbenchEngine:
             self.add_obstacle(56.0, 0.05, 0, 4.4, 1.90, "custom")
             self.add_obstacle(74.0, -2.45, -4, 4.3, 1.85, "car")
             self.add_obstacle(96.0, 0.10, 6, 4.6, 1.90, "car")
+        elif mode == "dyn_cutin":
+            if not preserve_auto:
+                st["autoSpawn"] = False
+            self.add_obstacle(22.0, 2.45, 0.0, 4.5, 1.90, "car", vx=6.5, target_l=0.0, dyn_mode="cut_in")
+            self.add_obstacle(48.0, 0.0, 0.0, 4.6, 1.95, "car", vx=8.0, target_l=0.0, dyn_mode="cruise")
+            self.add_obstacle(72.0, 2.45, 0.0, 4.8, 1.95, "car", vx=6.0, target_l=0.0, dyn_mode="cut_in")
+        elif mode == "dyn_convoy":
+            if not preserve_auto:
+                st["autoSpawn"] = False
+            self.add_obstacle(22.0, 0.0, 0.0, 5.8, 2.00, "truck", vx=4.5, target_l=0.0, dyn_mode="slow_truck")
+            self.add_obstacle(42.0, 2.45, 0.0, 5.6, 2.00, "truck", vx=5.5, target_l=2.45, dyn_mode="slow_truck")
+            self.add_obstacle(64.0, 0.0, 0.0, 4.6, 1.90, "car", vx=5.8, target_l=0.0, dyn_mode="cruise")
+            self.add_obstacle(86.0, 2.45, 0.0, 5.8, 2.00, "truck", vx=4.8, target_l=0.0, dyn_mode="cut_in")
         elif mode == "sudden":
             if not preserve_auto:
                 st["autoSpawn"] = True
@@ -390,6 +428,19 @@ class WorkbenchEngine:
 
     def _plan_vehicle(self, car: Dict[str, Any], memo: Dict[str, Any], solver: MultiSatSolver) -> None:
         self.ad_road.ensure(self.ad_obs_state["roadType"], float(self.params.get("road_kappa", 0.0)), car["obs"][0])
+        if solver.is_ego_solver and self._published_agents:
+            max_res = 0.0
+            first_cw = None
+            for ag in self._published_agents:
+                pr = ag.get("predResidual")
+                if pr is not None and float(pr) > max_res:
+                    max_res = float(pr)
+                cw = ag.get("conflictWindow")
+                if cw and first_cw is None:
+                    first_cw = cw
+            memo["interactiveFeedback"] = {"predResidual": max_res, "conflictWindow": first_cw}
+        else:
+            memo["interactiveFeedback"] = None
         obs_meas = measure_obstacles(self.ad_obs_state["list"], self.params, car["step"])
         memo["lastPlan"] = solver.plan(car["obs"], obs_meas, self.params, car["step"], memo)
         memo["lastPlanStep"] = car["step"]
@@ -571,8 +622,53 @@ class WorkbenchEngine:
             self.pair["breaks"] += 1
         self.pair["stable"] = self.pair["stable"] + 1 if settled else 0
 
+    def _advance_dynamic_obstacles(self, s_ego: float, dt: float = 0.005) -> None:
+        obs_list = self.ad_obs_state["list"]
+        if not obs_list:
+            return
+        for idx, o in enumerate(obs_list):
+            dyn_mode = str(o.get("dynMode", "static"))
+            v_des = float(o.get("vDes", o.get("vx", 0.0)))
+            if dyn_mode == "static" and abs(v_des) <= 1e-4:
+                continue
+            vx = float(o.get("vx", v_des))
+            s_o = float(o["s"])
+            l_o = float(o["l"])
+            # Simple IDM-like longitudinal safety spacing behind obstacles ahead in same lane
+            a_cmd = 1.6 * (v_des - vx)
+            for j, o2 in enumerate(obs_list):
+                if j == idx:
+                    continue
+                if abs(float(o2["l"]) - l_o) < 1.65:
+                    ds = float(o2["s"]) - s_o - 0.5 * (float(o["len"]) + float(o2["len"]))
+                    if 0.0 < ds < 22.0:
+                        dv = vx - float(o2.get("vx", 0.0))
+                        s_star = 2.5 + 1.1 * vx + max(0.0, vx * dv) / 3.2
+                        if ds < s_star:
+                            a_cmd = min(a_cmd, -3.5 * ((s_star / max(0.8, ds)) ** 2 - 1.0))
+            a_cmd = clamp(a_cmd, -5.0, 2.2)
+            vx = clamp(vx + a_cmd * dt, 0.0, max(v_des, 14.0))
+            o["vx"] = vx
+            o["s"] = s_o + vx * dt
+
+            # Cut-in lateral motion when Ego approaches within 38 m
+            if dyn_mode == "cut_in" and (s_o - s_ego) < 38.0 and (s_o - s_ego) > -4.0:
+                t_l = float(o.get("targetL", l_o))
+                dl = t_l - l_o
+                if abs(dl) > 0.03:
+                    vy = clamp(0.85 * dl, -1.05, 1.05)
+                    o["vy"] = vy
+                    o["l"] = l_o + vy * dt
+                    o["yawDeg"] = clamp(math.degrees(math.atan2(vy, max(2.5, vx))), -16.0, 16.0)
+                else:
+                    o["vy"] = 0.0
+                    o["yawDeg"] = 0.0
+            else:
+                o["vy"] = 0.0
+
     def _update_obstacles_per_step(self, true_state: Sequence[float]) -> None:
         s_pos, l_pos, epsi_pos = true_state[0], true_state[1], true_state[4]
+        self._advance_dynamic_obstacles(s_pos, 0.005)
         self.ad_road.ensure(self.ad_obs_state["roadType"], float(self.params.get("road_kappa", 0.0)), s_pos)
         if self.ad_obs_state["autoSpawn"] and self.ego_road() is not self.turn_road:
             max_s = max((o["s"] for o in self.ad_obs_state["list"]), default=s_pos + 10.0)
@@ -661,7 +757,8 @@ class WorkbenchEngine:
     def _refresh_published_agents(self) -> List[Dict[str, Any]]:
         lp = self.ad_planner.get("lastPlan")
         lp_step = int(self.ad_planner.get("lastPlanStep", -999))
-        if not lp or not self.pair:
+        has_dyn = any(abs(float(o.get("vx", 0.0))) > 1e-3 or str(o.get("dynMode", "static")) != "static" for o in self.ad_obs_state["list"])
+        if not lp or (not self.pair and not has_dyn):
             self._published_agents = []
             return self._published_agents
         if self._pub_plan_step == lp_step and self._published_agents:
@@ -677,6 +774,7 @@ class WorkbenchEngine:
             act_delay_sec=act_delay,
             prev_published=self._prev_published_agents,
             dt_since_prev=dt_since,
+            obs_list=self.ad_obs_state["list"] if has_dyn else None,
         )
         self._prev_published_agents = agents
         self._prev_published_t = self.rt["t"]
@@ -1138,12 +1236,22 @@ class WorkbenchEngine:
                 "collidingNow": st["collidingNow"],
                 "safeMargin": self.obs_safe_margin,
                 "list": [
-                    {"id": o["id"], "s": round(o["s"], 3), "l": round(o["l"], 3), "yawDeg": round(o["yawDeg"], 2), "len": round(o["len"], 2), "wid": round(o["wid"], 2), "kind": o["kind"], "collided": o["collided"]}
+                    {
+                        "id": o["id"], "s": round(o["s"], 3), "l": round(o["l"], 3),
+                        "yawDeg": round(o["yawDeg"], 2), "len": round(o["len"], 2),
+                        "wid": round(o["wid"], 2), "kind": o["kind"], "collided": o["collided"],
+                        **(
+                            {"vx": round(float(o.get("vx", 0.0)), 2), "dynMode": str(o.get("dynMode", "static"))}
+                            if (abs(float(o.get("vx", 0.0))) > 1e-3 or str(o.get("dynMode", "static")) != "static")
+                            else {}
+                        ),
+                    }
                     for o in st["list"]
                 ],
             },
             "isPair": is_pair_mode(st["mode"]),
             "plan": self.serialize_plan_for_ui(),
+            "interactiveAgents": self._refresh_published_agents(),
             "cbfRefPts": cbf_ref,
             "extForce": self.ext_force,
             "incremental": incremental,

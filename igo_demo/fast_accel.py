@@ -47,6 +47,7 @@ class ObsC(ctypes.Structure):
         ("bx", ctypes.c_double), ("by", ctypes.c_double),
         ("len", ctypes.c_double), ("wid", ctypes.c_double),
         ("s", ctypes.c_double), ("l", ctypes.c_double),
+        ("vx", ctypes.c_double), ("vy", ctypes.c_double), ("target_l", ctypes.c_double),
     ]
 
 
@@ -374,6 +375,9 @@ def _pack_common_c(
         obs_arr[idx].wid = float(o["wid"])
         obs_arr[idx].s = float(o["s"])
         obs_arr[idx].l = float(o["l"])
+        obs_arr[idx].vx = float(o.get("vx", 0.0))
+        obs_arr[idx].vy = float(o.get("vy", 0.0))
+        obs_arr[idx].target_l = float(o.get("targetL", o["l"]))
 
     pc = PeerC()
     peer_bufs: List[Any] = []

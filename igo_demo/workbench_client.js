@@ -1371,7 +1371,166 @@
     const winData = simData.filter((r) => r.t >= tStart - 1e-6);
     return { tStart, tEnd, winData };
   }
+  let stDiagramMode = false;
+
+  function drawSTDiagram(ctx, w, h) {
+    const rec = simData[viewIdx];
+    const viewCtx = getViewContext(rec);
+    const plan = viewCtx.plan;
+    const best = plan && plan.best;
+    const agents = viewCtx.agents || [];
+    const obsList = viewCtx.obstacles || [];
+    const td = viewCtx.terminalDiag || null;
+
+    const padL = 44, padR = 12, padT = 12, padB = 22;
+    const pw = Math.max(20, w - padL - padR), ph = Math.max(20, h - padT - padB);
+    ctx.fillStyle = '#fafaf8';
+    ctx.fillRect(0, 0, w, h);
+
+    if (!best || !best.X || best.X.length < 2) {
+      ctx.fillStyle = '#64748b'; ctx.font = '11px var(--sans)';
+      ctx.fillText('ST 时空图：等待规划轨迹...', padL + 8, padT + 22);
+      return;
+    }
+
+    const egoX = best.X;
+    const egoT = best.tGrid && best.tGrid.length === egoX.length
+      ? best.tGrid
+      : egoX.map((_, i) => i * 0.05);
+    const s0 = egoX[0][0];
+    const tail = (td && Array.isArray(td.terminalTail)) ? td.terminalTail : [];
+    const tailT = (td && Array.isArray(td.tailTGrid)) ? td.tailTGrid : [];
+    const brk = (td && Array.isArray(td.brakeCertTraj)) ? td.brakeCertTraj : [];
+
+    let tMax = Math.max(3.5, egoT[egoT.length - 1] || 3.5);
+    if (tailT.length) tMax = Math.max(tMax, tailT[tailT.length - 1]);
+    let sMax = Math.max(30.0, (egoX[egoX.length - 1][0] - s0) + 6.0);
+    if (tail.length) sMax = Math.max(sMax, (tail[tail.length - 1][0] - s0) + 4.0);
+    sMax = Math.min(120.0, sMax);
+    const sMin = -4.0;
+
+    const toX = (tau) => padL + (clampVal(tau, 0, tMax) / Math.max(1e-3, tMax)) * pw;
+    const toY = (ds) => padT + ph - ((clampVal(ds, sMin, sMax) - sMin) / Math.max(1e-3, sMax - sMin)) * ph;
+
+    // Grid & axes
+    ctx.strokeStyle = '#e5e7eb'; ctx.lineWidth = 1;
+    for (let k = 0; k <= 4; k++) {
+      const gy = padT + (ph * k) / 4;
+      ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(w - padR, gy); ctx.stroke();
+      const gv = sMax - ((sMax - sMin) * k) / 4;
+      ctx.fillStyle = '#64748b'; ctx.font = '9.5px "DejaVu Sans Mono", monospace'; ctx.textAlign = 'right';
+      ctx.fillText(gv.toFixed(0) + 'm', padL - 4, gy + 3);
+    }
+    for (let k = 0; k <= 5; k++) {
+      const gx = padL + (pw * k) / 5;
+      ctx.beginPath(); ctx.moveTo(gx, padT); ctx.lineTo(gx, h - padB); ctx.stroke();
+      ctx.fillStyle = '#64748b'; ctx.textAlign = 'center';
+      ctx.fillText(((tMax * k) / 5).toFixed(1) + 's', gx, h - 6);
+    }
+    ctx.textAlign = 'left';
+
+    // Static obstacles horizontal occupancy bands (within +/-1.8m of ego s=0 lane)
+    for (const o of obsList) {
+      if ((o.vx && Math.abs(o.vx) > 0.1) || (o.dynMode && o.dynMode !== 'static')) continue;
+      const ds = o.s - s0;
+      const hl = (o.len || 4.5) * 0.5 + 2.0;
+      if (ds + hl < sMin || ds - hl > sMax) continue;
+      const yTop = toY(ds + hl), yBot = toY(ds - hl);
+      ctx.fillStyle = Math.abs(o.l) < 1.3 ? 'rgba(239, 68, 68, 0.14)' : 'rgba(148, 163, 184, 0.14)';
+      ctx.fillRect(padL, yTop, pw, Math.max(2, yBot - yTop));
+    }
+
+    // Dynamic / interactive agent space-time occupancy polygons
+    for (const ag of agents) {
+      const est = ag.expectedStates || [];
+      const tg = ag.tGrid || [];
+      if (est.length < 2 || tg.length < 2) continue;
+      const cw = ag.conflictWindow;
+      const hl = 2.4 + 2.0;
+      ctx.beginPath();
+      for (let i = 0; i < est.length && i < tg.length; i++) {
+        const px = toX(tg[i]), py = toY(est[i][0] - s0 + hl);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      for (let i = Math.min(est.length, tg.length) - 1; i >= 0; i--) {
+        ctx.lineTo(toX(tg[i]), toY(est[i][0] - s0 - hl));
+      }
+      ctx.closePath();
+      ctx.fillStyle = cw ? 'rgba(245, 158, 11, 0.24)' : 'rgba(8, 145, 178, 0.18)';
+      ctx.fill();
+      ctx.strokeStyle = cw ? '#d97706' : '#0891b2';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      for (let i = 0; i < est.length && i < tg.length; i++) {
+        const px = toX(tg[i]), py = toY(est[i][0] - s0);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+
+      // Highlight conflict window vertical band
+      if (cw && cw.length === 2) {
+        const cx0 = toX(cw[0]), cx1 = toX(cw[1]);
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.18)';
+        ctx.fillRect(cx0, padT, Math.max(3, cx1 - cx0), ph);
+      }
+    }
+
+    // Route-2 brake certificate trajectory (dotted red)
+    if (brk.length >= 2) {
+      const tBrk0 = egoT[egoT.length - 1] || 0;
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = '#dc2626'; ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      for (let i = 0; i < brk.length; i++) {
+        const px = toX(tBrk0 + i * 0.02), py = toY(brk[i][0] - s0);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Route-2 nominal terminal tail (dashed purple)
+    if (tail.length >= 2 && tailT.length >= 2) {
+      ctx.save();
+      ctx.setLineDash([5, 3]);
+      ctx.strokeStyle = '#7c3aed'; ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      for (let i = 0; i < tail.length && i < tailT.length; i++) {
+        const px = toX(tailT[i]), py = toY(tail[i][0] - s0);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Ego planned S-T curve (bold blue)
+    ctx.strokeStyle = '#1d4ed8'; ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    for (let i = 0; i < egoX.length; i++) {
+      const px = toX(egoT[i]), py = toY(egoX[i][0] - s0);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+
+    // Synced inner scrubber τ cursor
+    if (horizonTau > 1e-4) {
+      const tx = toX(horizonTau);
+      ctx.strokeStyle = '#7c3aed'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(tx, padT); ctx.lineTo(tx, h - padB); ctx.stroke();
+      ctx.fillStyle = '#7c3aed'; ctx.font = 'bold 9.5px "DejaVu Sans Mono", monospace';
+      ctx.fillText(`τ=${horizonTau.toFixed(2)}s`, Math.min(w - 58, tx + 3), padT + 11);
+    }
+  }
+
   function drawScope(scopeIdx) {
+    if (scopeIdx === 2 && stDiagramMode) {
+      const canvas = document.getElementById('scope2');
+      const { ctx, w, h } = fitCanvas(canvas);
+      ctx.clearRect(0, 0, w, h);
+      drawSTDiagram(ctx, w, h);
+      return;
+    }
     const sc = SCOPES[scopeIdx];
     const canvas = document.getElementById(`scope${scopeIdx}`);
     const { ctx, w, h } = fitCanvas(canvas);
@@ -2633,6 +2792,19 @@
   });
   document.getElementById('btnAddSuddenObs').addEventListener('click', () => postApi('/api/obs/sudden'));
   document.getElementById('btnAddRoadblock').addEventListener('click', () => postApi('/api/obs/roadblock'));
+  const btnAddDynCar = document.getElementById('btnAddDynCar');
+  if (btnAddDynCar) btnAddDynCar.addEventListener('click', () => postApi('/api/obs/dynamic'));
+  const btnToggleST = document.getElementById('btnToggleST');
+  if (btnToggleST) {
+    btnToggleST.addEventListener('click', () => {
+      stDiagramMode = !stDiagramMode;
+      btnToggleST.style.background = stDiagramMode ? '#1d4ed8' : '';
+      btnToggleST.style.color = stDiagramMode ? '#fff' : '';
+      const t2 = document.getElementById('scTitle2');
+      if (t2) t2.textContent = stDiagramMode ? 'ST 时空图 (Δs vs τ)' : (SCOPES[2]?.title || 'CH3');
+      drawScope(2);
+    });
+  }
   document.getElementById('btnAddRandObs').addEventListener('click', () => postApi('/api/obs/random'));
   document.getElementById('btnClearObs').addEventListener('click', () => {
     lastClickYaw.textContent = '';

@@ -570,6 +570,98 @@ def _publish_cooperative(
     return out.to_dict()
 
 
+def _publish_dynamic_obstacles(
+    ego_X: Sequence[Sequence[float]],
+    ego_t_grid: Sequence[float],
+    t_grid: List[float],
+    obs_list: Sequence[Dict[str, Any]],
+    ego_road: Any,
+    prev_published: Optional[Sequence[Any]] = None,
+    dt_since_prev: float = 0.0,
+) -> List[Dict[str, Any]]:
+    """Publish moving obstacle vehicles (vx != 0 or dynMode != 'static') as interactive agents."""
+    if not obs_list or not ego_X or not ego_t_grid:
+        return []
+    prev_by_id: Dict[int, Any] = {}
+    if prev_published:
+        for item in prev_published:
+            aid = item.agent_id if isinstance(item, AgentTrajectoryOut) else (item.get("agentId") if isinstance(item, dict) else None)
+            if aid is not None:
+                prev_by_id[int(aid)] = item
+
+    out_list: List[Dict[str, Any]] = []
+    ego_s0 = float(ego_X[0][0])
+    for o in obs_list:
+        vx = float(o.get("vx", 0.0))
+        vy = float(o.get("vy", 0.0))
+        dyn_mode = str(o.get("dynMode", "static"))
+        if abs(vx) <= 1e-3 and abs(vy) <= 1e-3 and dyn_mode == "static":
+            continue
+        s0 = float(o["s"])
+        if s0 < ego_s0 - 15.0 or s0 > ego_s0 + 110.0:
+            continue
+        l0 = float(o["l"])
+        target_l = float(o.get("targetL", l0))
+        aid = 100 + int(o.get("id", 0))
+        expected_states: List[List[float]] = []
+        free_flow_states: List[List[float]] = []
+        min_obb_gap = float("inf")
+        conflict_taus: List[float] = []
+
+        for tau in t_grid:
+            st_o = s0 + vx * tau
+            lt_o = l0
+            if abs(vy) > 1e-4:
+                dl_max = abs(vy) * tau
+                lt_o = l0 + clamp(target_l - l0, -dl_max, dl_max)
+            yaw_rel = clamp(math.atan2(vy, max(2.5, vx)), -0.32, 0.32) if (abs(vy) > 1e-4 and abs(target_l - lt_o) > 0.05) else math.radians(float(o.get("yawDeg", 0.0)))
+            expected_states.append([st_o, lt_o, vx, 0.0, yaw_rel])
+            free_flow_states.append([s0 + vx * tau, l0, vx, 0.0, 0.0])
+
+            ego_st = interpolate_traj_at_tau(ego_X, ego_t_grid, tau)
+            if ego_st is not None:
+                ex, ey, eyaw = _ego_world_pose(ego_st, ego_road)
+                if ego_road is not None and hasattr(ego_road, "frenet_to_world"):
+                    owx, owy, oyaw, _, _ = ego_road.frenet_to_world(st_o, lt_o, yaw_rel)
+                else:
+                    owx, owy, oyaw = st_o, lt_o, yaw_rel
+                obox = {
+                    "wx": owx, "wy": owy,
+                    "bx": math.cos(oyaw), "by": math.sin(oyaw),
+                    "len": float(o.get("len", 4.6)), "wid": float(o.get("wid", 1.95)),
+                    "rBound": math.hypot(float(o.get("len", 4.6)) * 0.5, float(o.get("wid", 1.95)) * 0.5),
+                }
+                g = exact_obb_sat_gap_world(ex, ey, eyaw, obox)
+                if g < min_obb_gap:
+                    min_obb_gap = g
+                if g < CONFLICT_GAP_THRESHOLD:
+                    conflict_taus.append(tau)
+
+        conflict_window = (conflict_taus[0], conflict_taus[-1]) if conflict_taus else None
+        prev_item = prev_by_id.get(aid)
+        pred_res = _compute_pred_residual(s0, l0, [prev_item], dt_since_prev) if prev_item is not None else None
+        role_str = "assert" if dyn_mode == "cut_in" else "yield"
+        out = AgentTrajectoryOut(
+            agent_id=aid,
+            role=role_str,
+            yield_prob=0.15 if dyn_mode == "cut_in" else 0.70,
+            t_grid=t_grid,
+            expected_states=expected_states,
+            mode_weights=[1.0],
+            modal_paths=[expected_states],
+            min_obb_gap=min_obb_gap if math.isfinite(min_obb_gap) else 99.0,
+            conflict_window=conflict_window,
+            interaction_cost=0.0,
+            mode_labels=[f"Dynamic {dyn_mode} (v={vx:.1f}m/s)"],
+            free_flow_states=free_flow_states,
+            pred_residual=pred_res,
+            mode=f"dynamic_{dyn_mode}",
+            current_state=[s0, l0, vx, 0.0, math.radians(float(o.get("yawDeg", 0.0)))],
+        )
+        out_list.append(out.to_dict())
+    return out_list
+
+
 def publish_interactive_agents(
     ego_plan_best: Optional[Dict[str, Any]],
     pair_state: Optional[Dict[str, Any]],
@@ -579,18 +671,10 @@ def publish_interactive_agents(
     act_delay_sec: float = 0.0,
     prev_published: Optional[Sequence[Any]] = None,
     dt_since_prev: float = 0.0,
+    obs_list: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Publish structured interactive peer trajectories alongside the ego plan.
-
-    Supports both:
-      (a) Non-cooperative / independent pair mode (`pair_state.get("drivers")` and
-          `ad_planner_peer` having `"weights"`): rolls out all 6 modes in `RESPONSE_MODES`
-          plus free-flow baseline.
-      (b) Cooperative dual-IGO pair mode (`pair_state` without `"drivers"`): interpolates
-          the peer's planned trajectory from `pair_state["memo"]["lastPlan"]["best"]`.
-    Returns `[]` when `pair_state is None` or `ego_plan_best is None`.
-    """
-    if pair_state is None or ego_plan_best is None:
+    """Publish structured interactive peer & dynamic-vehicle trajectories alongside the ego plan."""
+    if ego_plan_best is None:
         return []
     ego_X = ego_plan_best.get("X")
     ego_t_grid = ego_plan_best.get("tGrid")
@@ -598,41 +682,56 @@ def publish_interactive_agents(
         return []
 
     t_grid = _build_horizon_grid(ego_t_grid)
+    agents: List[Dict[str, Any]] = []
 
-    if pair_state.get("drivers"):
-        if not ad_planner_peer or not ad_planner_peer.get("weights"):
-            return []
-        return [
-            _publish_non_cooperative(
+    if pair_state is not None:
+        if pair_state.get("drivers"):
+            if ad_planner_peer and ad_planner_peer.get("weights"):
+                agents.append(
+                    _publish_non_cooperative(
+                        ego_X=ego_X,
+                        ego_t_grid=ego_t_grid,
+                        t_grid=t_grid,
+                        pair_state=pair_state,
+                        ad_planner_peer=ad_planner_peer,
+                        ego_road=ego_road,
+                        act_delay_sec=act_delay_sec,
+                        prev_published=prev_published,
+                        dt_since_prev=dt_since_prev,
+                    )
+                )
+        else:
+            agents.append(
+                _publish_cooperative(
+                    ego_X=ego_X,
+                    ego_t_grid=ego_t_grid,
+                    t_grid=t_grid,
+                    pair_state=pair_state,
+                    ad_planner_peer=ad_planner_peer,
+                    params=params,
+                    ego_road=ego_road,
+                    prev_published=prev_published,
+                    dt_since_prev=dt_since_prev,
+                )
+            )
+
+    if obs_list:
+        agents.extend(
+            _publish_dynamic_obstacles(
                 ego_X=ego_X,
                 ego_t_grid=ego_t_grid,
                 t_grid=t_grid,
-                pair_state=pair_state,
-                ad_planner_peer=ad_planner_peer,
+                obs_list=obs_list,
                 ego_road=ego_road,
-                act_delay_sec=act_delay_sec,
                 prev_published=prev_published,
                 dt_since_prev=dt_since_prev,
             )
-        ]
-
-    return [
-        _publish_cooperative(
-            ego_X=ego_X,
-            ego_t_grid=ego_t_grid,
-            t_grid=t_grid,
-            pair_state=pair_state,
-            ad_planner_peer=ad_planner_peer,
-            params=params,
-            ego_road=ego_road,
-            prev_published=prev_published,
-            dt_since_prev=dt_since_prev,
         )
-    ]
+    return agents
 
 
 def _freeze_obstacle(obs: Dict[str, Any]) -> Dict[str, Any]:
-    return {
+    out = {
         "id": int(obs.get("id", 0)),
         "s": _safe_float(obs.get("s", 0.0), 3, 0.0),
         "l": _safe_float(obs.get("l", 0.0), 3, 0.0),
@@ -642,6 +741,11 @@ def _freeze_obstacle(obs: Dict[str, Any]) -> Dict[str, Any]:
         "kind": str(obs.get("kind", "car")),
         "collided": bool(obs.get("collided", False)),
     }
+    if abs(float(obs.get("vx", 0.0))) > 1e-4 or str(obs.get("dynMode", "static")) != "static":
+        out["vx"] = _safe_float(obs.get("vx", 0.0), 2, 0.0)
+        out["vy"] = _safe_float(obs.get("vy", 0.0), 2, 0.0)
+        out["dynMode"] = str(obs.get("dynMode", "static"))
+    return out
 
 
 def _freeze_ext_force(ext_force: Optional[Any]) -> Optional[Any]:

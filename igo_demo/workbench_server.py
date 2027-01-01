@@ -166,6 +166,9 @@ def dispatch_request(
                 elif path == "/api/obs/roadblock":
                     eng.add_roadblock()
                     payload = eng.serialize_state(include_meta=False, since_seq=since_seq)
+                elif path == "/api/obs/dynamic":
+                    eng.add_dynamic_cutin_car()
+                    payload = eng.serialize_state(include_meta=False, since_seq=since_seq)
                 elif path == "/api/obs/random":
                     eng.spawn_random_obstacle(eng.rt["s"][0] + 24.0 + eng.ad_obs_state["rng"]() * 18.0)
                     payload = eng.serialize_state(include_meta=False, since_seq=since_seq)
