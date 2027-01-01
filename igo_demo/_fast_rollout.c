@@ -7,6 +7,9 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -484,6 +487,26 @@ static inline void step_plant_fast_c(
     if (x[2] == 0.0 && x[3] < 0.0) x[3] = 0.0;
 }
 
+static inline void step_plant_rk4_c(
+    double x[6], const double u[2],
+    const RoadC *rd, double a_min, double k_lim, double ay_drift, double h
+) {
+    double a[6], b[6], c[6], d[6], xt[6];
+    plant_deriv_c(x, u, rd, a_min, k_lim, ay_drift, a);
+    for (int i = 0; i < 6; i++) xt[i] = x[i] + 0.5 * h * a[i];
+    plant_deriv_c(xt, u, rd, a_min, k_lim, ay_drift, b);
+    for (int i = 0; i < 6; i++) xt[i] = x[i] + 0.5 * h * b[i];
+    plant_deriv_c(xt, u, rd, a_min, k_lim, ay_drift, c);
+    for (int i = 0; i < 6; i++) xt[i] = x[i] + h * c[i];
+    plant_deriv_c(xt, u, rd, a_min, k_lim, ay_drift, d);
+    double h6 = h / 6.0;
+    for (int i = 0; i < 6; i++) x[i] += h6 * (a[i] + 2.0 * b[i] + 2.0 * c[i] + d[i]);
+    if (x[2] < 0.0) x[2] = 0.0;
+    x[3] = clamp_d(x[3], a_min, 3.0);
+    x[5] = sat_d(x[5], k_lim);
+    if (x[2] == 0.0 && x[3] < 0.0) x[3] = 0.0;
+}
+
 static inline void shaped_act_step_c(
     const double u[2], double prev_w, const double b[2], double tau, double dt,
     double end[2], double avg[2]
@@ -534,10 +557,11 @@ typedef struct {
     double mode_loss;
 } GeoC;
 
-static void clearance_fast_c(
+static void clearance_c(
     const double x[6], const RoadC *rd, const ObsC *obs, int n_obs,
     double hard, double obs_span, double curb_span, double delay,
     double act_delay, const PeerC *peer, RespStateC bank[6], double elapsed, double k_veh,
+    int fast_mode,
     GeoC *geo
 ) {
     double s = x[0], l = x[1], v = x[2], e = x[4], k = x[5];
@@ -616,6 +640,7 @@ static void clearance_fast_c(
     }
 
     int is_str = rd->is_straight && rd->turn_at == 0.0;
+    int n_it = fast_mode ? 3 : 5;
     for (int corner = 0; corner < 4; corner++) {
         double h_off = corner < 2 ? P_FRONT : -R_REAR;
         double z_off = (corner & 1) ? H_WID : -H_WID;
@@ -628,7 +653,7 @@ static void clearance_fast_c(
             double cy = ry + h_off * sn + z_off * c;
             st = s + h_off;
             L_val = 0.0;
-            for (int it = 0; it < 3; it++) {
+            for (int it = 0; it < n_it; it++) {
                 double fx, fy, fth, ftx, fty, fnx, fny, fk;
                 road_sample_c(rd, st, &fx, &fy, &fth, &ftx, &fty, &fnx, &fny, &fk);
                 double ddx = cx - fx, ddy = cy - fy;
@@ -669,6 +694,9 @@ typedef struct {
     int term_mode;
     double term_tail_sec;
     double term_beta;
+    int fast_mode; /* 1=fast RK2, 0=exact RK4 */
+    int horizon_mode; /* 0=spatial_plus_tail, 1=fixed_time_plus_tail */
+    double fixed_t_plan;
 } RolloutParamsC;
 
 static void forward_c(
@@ -887,6 +915,7 @@ typedef struct {
     int term_brake_safe;
     double term_brake_mg, term_tail_mg;
     double lyap_y1, lyap_y2, lyap_y3, lyap_vlat, lyap_vlon;
+    int n_tail, n_brake;
 } RolloutOutC;
 
 static void eval_lyap_c(const double xe[6], double l_nom, double v_road, double k_road, RolloutOutC *out) {
@@ -912,13 +941,19 @@ static void eval_lyap_c(const double xe[6], double l_nom, double v_road, double 
     out->lyap_vlat = v_lat; out->lyap_vlon = v_lon;
 }
 
-static void eval_terminal_fast_c(
+static void eval_terminal_c(
     const double x_n[6], double w_n, const double b_n[2], double lf_n, double elapsed_n,
     double end_clear, const RolloutParamsC *rp, const RoadC *rd, const ObsC *obs, int n_obs,
-    const PeerC *peer, const PolicyC *pol, RolloutOutC *out
+    const PeerC *peer, const PolicyC *pol,
+    double *out_tail_X, double *out_tail_t, int max_tail,
+    double *out_brake_X, int max_brake,
+    RolloutOutC *out
 ) {
     int mode = rp->term_mode;
+    int fast_m = rp->fast_mode;
     double l_nom = 0.0;
+    out->n_tail = 0;
+    out->n_brake = 0;
     if (mode == 0) {
         out->term_cost = 0.58 * end_clear * x_n[1] * x_n[1];
         out->term_j_tail = 0.0; out->term_v_res = 0.0; out->term_b_brake = 0.0;
@@ -934,9 +969,10 @@ static void eval_terminal_fast_c(
         double dk = x_n[5] - kr / den;
         double v_def = v_road - x_n[2]; if (v_def < 0.0) v_def = 0.0;
         double vr_d = v_road > 3.0 ? v_road : 3.0;
-        out->term_cost = 0.5 * (
-            2.4 * end_clear * dl * dl + 4.5 * x_n[4] * x_n[4] + 120.0 * dk * dk
-            + 2.0 * (v_def / vr_d) * (v_def / vr_d) + 0.16 * x_n[3] * x_n[3]
+        double w_cl = end_clear > 0.05 ? end_clear : 0.05;
+        out->term_cost = (
+            w_cl * 0.85 * dl * dl + 6.0 * x_n[4] * x_n[4] + 120.0 * dk * dk
+            + 1.20 * (v_def / vr_d) * (v_def / vr_d) + 0.08 * x_n[3] * x_n[3]
         );
         out->term_j_tail = 0.0; out->term_v_res = 0.0; out->term_b_brake = 0.0;
         out->term_brake_safe = 1;
@@ -944,7 +980,7 @@ static void eval_terminal_fast_c(
         return;
     }
 
-    /* Layer 1 (Mode 3 only): Braking-invariant safety gate (fast analytical precheck + braking sim) */
+    /* Layer 1 (Mode 3 only): Braking-invariant safety gate */
     double b_brake = 0.0;
     int brake_safe = 1;
     double brake_mg = 99.0;
@@ -957,7 +993,7 @@ static void eval_terminal_fast_c(
         int need_sim = 1;
         if (vn <= 0.15) {
             need_sim = 0;
-        } else if (peer->peer_mode == 0 && fabs(x_n[4]) < 0.12 && fabs(kr0) < 0.015) {
+        } else if (fast_m && peer->peer_mode == 0 && fabs(x_n[4]) < 0.12 && fabs(kr0) < 0.015) {
             double c_left = AD_ROAD_L_MAX - (x_n[1] + H_WID);
             double c_right = (x_n[1] - H_WID) - AD_ROAD_L_MIN;
             double c_min = c_left < c_right ? c_left : c_right;
@@ -974,8 +1010,9 @@ static void eval_terminal_fast_c(
         if (need_sim) {
             double xb[6] = { x_n[0], x_n[1], x_n[2], x_n[3], x_n[4], x_n[5] };
             double wb = w_n, bb[2] = { b_n[0], b_n[1] };
-            double dt_b = 0.05;
+            double dt_b = fast_m ? 0.05 : 0.02;
             double t_loc = 0.0;
+            int max_b_it = fast_m ? 140 : 350;
             RespStateC bank_b[6];
             if (peer->peer_mode == 2) {
                 init_resp_bank_c(peer, bank_b);
@@ -984,11 +1021,17 @@ static void eval_terminal_fast_c(
                 step_resp_bank_c(bank_b, peer, xb, elapsed_n + rp->act_delay, rp->k_veh);
             }
             double b_mc = 99.0, b_ay = 0.0;
-            double hard_chk = rp->hard + 0.01;
-            double ay_chk = rp->ay_max * 1.02;
-            for (int it = 0; it < 140; it++) {
+            double hard_chk = rp->hard + (fast_m ? 0.01 : 0.0);
+            double ay_chk = rp->ay_max * (fast_m ? 1.02 : 1.005);
+            for (int it = 0; it < max_b_it; it++) {
+                if (!fast_m && out_brake_X && out->n_brake < max_brake) {
+                    out_brake_X[out->n_brake * 3] = xb[0];
+                    out_brake_X[out->n_brake * 3 + 1] = xb[1];
+                    out_brake_X[out->n_brake * 3 + 2] = xb[2];
+                    out->n_brake++;
+                }
                 GeoC gb;
-                clearance_fast_c(xb, rd, obs, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank_b, elapsed_n + t_loc, rp->k_veh, &gb);
+                clearance_c(xb, rd, obs, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank_b, elapsed_n + t_loc, rp->k_veh, fast_m, &gb);
                 if (gb.mg < brake_mg) brake_mg = gb.mg;
                 if (gb.mc < b_mc) b_mc = gb.mc;
                 double ay = xb[2] * xb[2] * fabs(xb[5]);
@@ -1005,7 +1048,8 @@ static void eval_terminal_fast_c(
                 double bn[2], mean[2];
                 shaped_act_step_c(u_b, wb, bb, rp->tau, dt_b, bn, mean);
                 double ur[2] = { mean[0] * rp->gain_sc, mean[1] * rp->gain_sc + rp->act_bias };
-                step_plant_fast_c(xb, ur, rd, rp->a_min, rp->k_lim, rp->ay_drift, dt_b);
+                if (fast_m) step_plant_fast_c(xb, ur, rd, rp->a_min, rp->k_lim, rp->ay_drift, dt_b);
+                else step_plant_rk4_c(xb, ur, rd, rp->a_min, rp->k_lim, rp->ay_drift, dt_b);
                 bb[0] = bn[0]; bb[1] = bn[1]; wb = u_b[1];
                 t_loc += dt_b;
             }
@@ -1019,12 +1063,11 @@ static void eval_terminal_fast_c(
         }
     }
 
-    /* Layer 2: Frozen nominal rollout (NOMINAL_C, L_nom=0) */
+    /* Layer 2: Frozen nominal rollout (NOMINAL_C) */
     double t_tail = clamp_d(rp->term_tail_sec, 0.5, 4.0);
     double beta = rp->term_beta > 0.0 ? rp->term_beta : 0.0;
-    double dt_t = 0.10;
+    double dt_t = fast_m ? 0.10 : 0.05;
     double s_tail_end = x_n[0] + fmax(35.0, (rp->v_cruise + 4.0) * t_tail + 20.0);
-    /* Build local nominal road speed grid on stack (max 128 points) */
     double g_ds = 2.0;
     int rg_n = (int)ceil((s_tail_end - x_n[0] + 16.0) / g_ds) + 1;
     if (rg_n < 4) rg_n = 4;
@@ -1085,15 +1128,21 @@ static void eval_terminal_fast_c(
     double ay_m = rp->ay_max > 1.0 ? rp->ay_max : 1.0;
     double tau_loc = 0.0, j_tail = 0.0, tail_mg = 99.0;
     int use_held = rp->tc_ms >= 20.0;
+    int max_t_it = (int)ceil(t_tail / dt_t) + 2;
 
-    for (int it = 0; it < 50; it++) {
+    for (int it = 0; it < max_t_it; it++) {
         if (tau_loc >= t_tail - 1e-9) break;
         double h = t_tail - tau_loc; if (h > dt_t) h = dt_t;
         double t_cur = elapsed_n + tau_loc;
         double disc = exp(-beta * tau_loc);
         GeoC gt;
-        clearance_fast_c(xt, rd, obs, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank_t, t_cur, rp->k_veh, &gt);
+        clearance_c(xt, rd, obs, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank_t, t_cur, rp->k_veh, fast_m, &gt);
         if (gt.mg < tail_mg) tail_mg = gt.mg;
+        if (!fast_m && out_tail_X && out_tail_t && out->n_tail < max_tail) {
+            for (int j = 0; j < 6; j++) out_tail_X[out->n_tail * 6 + j] = xt[j];
+            out_tail_t[out->n_tail] = t_cur;
+            out->n_tail++;
+        }
         double ay = xt[2] * xt[2] * fabs(xt[5]);
         double dO = obs_pref - gt.mg; if (dO < 0.0) dO = 0.0;
         double dC = curb_pref - gt.mc; if (dC < 0.0) dC = 0.0;
@@ -1119,9 +1168,15 @@ static void eval_terminal_fast_c(
         if (use_held) held_input_c(ut, wt, bt, rp->tau, h, bn, mean);
         else shaped_act_step_c(ut, wt, bt, rp->tau, h, bn, mean);
         double ur[2] = { mean[0] * rp->gain_sc, mean[1] * rp->gain_sc + rp->act_bias };
-        step_plant_fast_c(xt, ur, rd, rp->a_min, rp->k_lim, rp->ay_drift, h);
+        if (fast_m) step_plant_fast_c(xt, ur, rd, rp->a_min, rp->k_lim, rp->ay_drift, h);
+        else step_plant_rk4_c(xt, ur, rd, rp->a_min, rp->k_lim, rp->ay_drift, h);
         bt[0] = bn[0]; bt[1] = bn[1]; wt = ut[1]; lft = lfn;
         tau_loc += h;
+    }
+    if (!fast_m && out_tail_X && out_tail_t && out->n_tail < max_tail) {
+        for (int j = 0; j < 6; j++) out_tail_X[out->n_tail * 6 + j] = xt[j];
+        out_tail_t[out->n_tail] = elapsed_n + tau_loc;
+        out->n_tail++;
     }
 
     double v_road_end = eval_road_v_c(&pol_nom, xt[0]);
@@ -1135,16 +1190,22 @@ static void eval_terminal_fast_c(
     out->term_cost = j_tail + out->term_v_res + b_brake;
 }
 
-/* Main exported entry point for fast_mode=True rollout */
-void fast_rollout_c(
+/* Main exported entry point supporting both fast_mode=1 (RK2) and fast_mode=0 (exact RK4) */
+void rollout_c(
     const double x0[6], double w0, const double b0[2], double lf0,
     const RolloutParamsC *rp, const RoadC *rd, const ObsC *obs, int n_obs,
     const PeerC *peer, const PolicyC *pol,
-    double *out_X,     /* caller buffer [321 * 6] */
-    double *out_U,     /* caller buffer [321 * 2] */
-    double *out_tgrid, /* caller buffer [321] */
+    double *out_X, int max_pts,
+    double *out_U,
+    double *out_tgrid,
+    double *out_tail_X, double *out_tail_t, int max_tail,
+    double *out_brake_X, int max_brake,
     RolloutOutC *out
 ) {
+    int fast_m = rp->fast_mode;
+    int max_it = fast_m ? 320 : 1200;
+    if (max_it > max_pts) max_it = max_pts;
+
     double x[6] = { x0[0], x0[1], x0[2], x0[3], x0[4], x0[5] };
     double w = w0, b[2] = { b0[0], b0[1] }, lf = lf0;
     double elapsed = 0.0, pre_rem = rp->t_pre_use;
@@ -1158,8 +1219,8 @@ void fast_rollout_c(
 
     double obs_pref = rp->hard + (rp->obs_span < 0.48 ? rp->obs_span : 0.48);
     double curb_pref = rp->hard + 0.28;
-    double hard_chk = rp->hard + 0.02;
-    double ay_chk = rp->ay_max * 0.975;
+    double hard_chk = fast_m ? (rp->hard + 0.02) : rp->hard;
+    double ay_chk = fast_m ? (rp->ay_max * 0.975) : (rp->ay_max + 1e-6);
     double ay_m = rp->ay_max > 1.0 ? rp->ay_max : 1.0;
     int use_held = rp->tc_ms >= 20.0;
 
@@ -1172,10 +1233,10 @@ void fast_rollout_c(
     out->ay_s = x[0]; out->ay_t = 0.0; out->ay_l = x[1]; out->ay_v = x[2]; out->ay_k = x[5];
 
     int n_pts = 0;
-    for (int i = 0; i < 320; i++) {
+    for (int i = 0; i < max_it; i++) {
         double s = x[0], l = x[1], v = x[2], a = x[3], e = x[4], k = x[5];
         GeoC geo;
-        clearance_fast_c(x, rd, obs, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank, elapsed, rp->k_veh, &geo);
+        clearance_c(x, rd, obs, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank, elapsed, rp->k_veh, fast_m, &geo);
         if (geo.mg < mg) {
             mg = geo.mg;
             out->mg_s = s; out->mg_t = elapsed; out->mg_l = l; out->mg_v = v;
@@ -1191,15 +1252,17 @@ void fast_rollout_c(
             peak = ay;
             out->ay_s = s; out->ay_t = elapsed; out->ay_l = l; out->ay_v = v; out->ay_k = k;
         }
-        for (int j = 0; j < 6; j++) out_X[n_pts * 6 + j] = x[j];
-        out_tgrid[n_pts] = elapsed;
+        if (out_X) {
+            for (int j = 0; j < 6; j++) out_X[n_pts * 6 + j] = x[j];
+        }
+        if (out_tgrid) out_tgrid[n_pts] = elapsed;
         n_pts++;
 
         if (!isfinite(s + l + v + a + e + k)) {
             reason = 1;
             if (!has_fail) {
                 has_fail = 1;
-                out->fail_s = n_pts > 1 ? out_X[(n_pts - 2) * 6] : x0[0];
+                out->fail_s = (out_X && n_pts > 1) ? out_X[(n_pts - 2) * 6] : x0[0];
                 out->fail_t = elapsed; out->fail_l = x0[1]; out->fail_v = x0[2]; out->fail_e = x0[4]; out->fail_k = x0[5];
                 out->fail_mg = geo.mg; out->fail_mc = geo.mc; out->fail_ay = 0.0;
                 out->fail_obs_l = geo.obs_l; out->fail_obs_s = geo.obs_s; out->fail_has_obs = geo.has_obs; out->fail_curb_side = 0;
@@ -1233,7 +1296,8 @@ void fast_rollout_c(
             out->fail_obs_l = geo.obs_l; out->fail_obs_s = geo.obs_s; out->fail_has_obs = geo.has_obs;
             out->fail_curb_side = geo.mr <= geo.ml ? 1 : -1;
         }
-        if (s >= rp->end_s) break;
+        if (s >= rp->end_s || (!fast_m && reason)) break;
+        if (rp->horizon_mode == 1 && rp->fixed_t_plan > 0.5 && elapsed >= rp->fixed_t_plan) break;
 
         int queue = 0;
         if (peer->peer_mode == 2 && peer->straight) {
@@ -1249,7 +1313,7 @@ void fast_rollout_c(
                     && geo.mg > rp->hard + 0.3 && fabs(a) < 1.0;
         if (elapsed >= 1.55 && (stopped || creep)) { waiting = 1; break; }
         if (!queue && elapsed > rp->t_pre_use + 1.2 && i >= 20 && v < 0.10 && fabs(w) < 0.03
-            && (s - out_X[(i - 20) * 6] < 0.18) && (rp->end_s - s > 1.0)) {
+            && (out_X && (s - out_X[(i - 20) * 6] < 0.18)) && (rp->end_s - s > 1.0)) {
             reason = 9;
             if (!has_fail) {
                 has_fail = 1;
@@ -1263,10 +1327,14 @@ void fast_rollout_c(
 
         double mesh;
         if (pre_rem > 0.01) mesh = 0.06;
-        else {
+        else if (fast_m) {
             double v15 = v > 1.5 ? v : 1.5;
             mesh = ((geo.mg < 1.5 || geo.mc < 0.4) ? 0.55 : 1.05) / v15;
             if (mesh > 0.12) mesh = 0.12;
+        } else {
+            double v12 = v > 1.2 ? v : 1.2;
+            mesh = 0.55 / v12;
+            if (mesh > 0.075) mesh = 0.075;
         }
         double h = use_held ? (rp->tc_ms * 0.001) : mesh;
 
@@ -1304,22 +1372,32 @@ void fast_rollout_c(
         double u[2], lf_next, lim_val;
         forward_c(x, b, w, lf, h, rp, pol, rd, peer, &geo, pre_rem, elapsed, u, &lf_next, &lim_val);
         if (!has_first) { has_first = 1; first_limit = lim_val; }
-        out_U[(n_pts - 1) * 2] = u[0];
-        out_U[(n_pts - 1) * 2 + 1] = u[1];
+        if (out_U) {
+            out_U[(n_pts - 1) * 2] = u[0];
+            out_U[(n_pts - 1) * 2 + 1] = u[1];
+        }
         tv += fabs(u[1] - w);
 
         double bn[2], mean[2];
         if (use_held) held_input_c(u, w, b, rp->tau, h, bn, mean);
         else shaped_act_step_c(u, w, b, rp->tau, h, bn, mean);
         double u_real[2] = { mean[0] * rp->gain_sc, mean[1] * rp->gain_sc + rp->act_bias };
-        step_plant_fast_c(x, u_real, rd, rp->a_min, rp->k_lim, rp->ay_drift, h);
+        if (fast_m) step_plant_fast_c(x, u_real, rd, rp->a_min, rp->k_lim, rp->ay_drift, h);
+        else step_plant_rk4_c(x, u_real, rd, rp->a_min, rp->k_lim, rp->ay_drift, h);
         b[0] = bn[0]; b[1] = bn[1]; w = u[1]; lf = lf_next;
         pre_rem = pre_rem - h; if (pre_rem < 0.0) pre_rem = 0.0;
         elapsed += h;
     }
 
-    const double *xe = &out_X[(n_pts - 1) * 6];
-    if (!waiting && xe[0] < rp->end_s && !reason) reason = 10;
+    double xe_arr[6];
+    if (out_X) {
+        for (int j = 0; j < 6; j++) xe_arr[j] = out_X[(n_pts - 1) * 6 + j];
+    } else {
+        for (int j = 0; j < 6; j++) xe_arr[j] = x[j];
+    }
+    const double *xe = xe_arr;
+    int reached_time = (rp->horizon_mode == 1 && rp->fixed_t_plan > 0.5 && elapsed >= rp->fixed_t_plan);
+    if (!waiting && !reached_time && xe[0] < rp->end_s && !reason) reason = 10;
     if (!has_fail && reason) {
         has_fail = 1;
         out->fail_s = xe[0]; out->fail_t = elapsed; out->fail_l = xe[1]; out->fail_v = xe[2];
@@ -1350,5 +1428,90 @@ void fast_rollout_c(
     out->t_obstacle = t_obs; out->t_edge = t_edge; out->t_follow_drop = follow_drop;
     out->t_l2_clear = l2_clear; out->t_ay_int = ay_int; out->t_rturn_int = rturn_int; out->t_v_loss_int = v_loss_int;
 
-    eval_terminal_fast_c(xe, w, b, lf, elapsed, end_clear, rp, rd, obs, n_obs, peer, pol, out);
+    eval_terminal_c(xe, w, b, lf, elapsed, end_clear, rp, rd, obs, n_obs, peer, pol, out_tail_X, out_tail_t, max_tail, out_brake_X, max_brake, out);
+}
+
+/* Multi-core GCD parallel batch rollout (evaluates N policies in 1 C call across all CPU cores!) */
+typedef struct {
+    const double *x0;
+    double w0;
+    const double *b0;
+    double lf0;
+    const RolloutParamsC *rp;
+    const RoadC *rd;
+    const ObsC *obs;
+    int n_obs;
+    const PeerC *peer;
+    int k0;
+    int M;
+    double rg_s0;
+    double rg_gds;
+    int rg_n;
+    const double *rg_vcap;
+    const double *batch_l;  /* [n_batch * M] */
+    const double *batch_vk; /* [n_batch * M] */
+    const double *batch_c;  /* [n_batch * 9] */
+    int stride_pts;         /* 321 */
+    double *batch_X;        /* [n_batch * stride_pts * 6] */
+    double *batch_U;        /* [n_batch * stride_pts * 2] */
+    double *batch_tgrid;    /* [n_batch * stride_pts] */
+    RolloutOutC *batch_out; /* [n_batch] */
+} BatchCtxC;
+
+static void batch_worker_c(void *ctx_ptr, size_t idx) {
+    const BatchCtxC *ctx = (const BatchCtxC *)ctx_ptr;
+    PolicyC pol;
+    pol.k0 = ctx->k0;
+    pol.M = ctx->M;
+    pol.l_arr = ctx->batch_l + idx * (size_t)ctx->M;
+    pol.v_knot = ctx->batch_vk + idx * (size_t)ctx->M;
+    pol.rg_s0 = ctx->rg_s0;
+    pol.rg_gds = ctx->rg_gds;
+    pol.rg_n = ctx->rg_n;
+    pol.rg_vcap = ctx->rg_vcap;
+    const double *csrc = ctx->batch_c + idx * 9;
+    for (int d = 0; d < 9; d++) pol.c[d] = csrc[d];
+
+    RolloutParamsC rp_loc = *(ctx->rp);
+    if (rp_loc.t_pre_use < 0.0) {
+        /* Negative sentinel means compute from pol.c[7] (tPreSteer) */
+        rp_loc.t_pre_use = pol.c[7];
+    }
+    size_t p_off = idx * (size_t)ctx->stride_pts;
+    rollout_c(
+        ctx->x0, ctx->w0, ctx->b0, ctx->lf0,
+        &rp_loc, ctx->rd, ctx->obs, ctx->n_obs, ctx->peer, &pol,
+        ctx->batch_X + p_off * 6, ctx->stride_pts,
+        ctx->batch_U + p_off * 2,
+        ctx->batch_tgrid + p_off,
+        NULL, NULL, 0, NULL, 0,
+        ctx->batch_out + idx
+    );
+}
+
+void batch_rollout_c(
+    int n_batch,
+    const double x0[6], double w0, const double b0[2], double lf0,
+    const RolloutParamsC *rp, const RoadC *rd, const ObsC *obs, int n_obs,
+    const PeerC *peer,
+    int k0, int M, double rg_s0, double rg_gds, int rg_n, const double *rg_vcap,
+    const double *batch_l, const double *batch_vk, const double *batch_c,
+    int stride_pts,
+    double *batch_X, double *batch_U, double *batch_tgrid,
+    RolloutOutC *batch_out
+) {
+    if (n_batch <= 0) return;
+    BatchCtxC ctx = {
+        x0, w0, b0, lf0, rp, rd, obs, n_obs, peer,
+        k0, M, rg_s0, rg_gds, rg_n, rg_vcap,
+        batch_l, batch_vk, batch_c, stride_pts,
+        batch_X, batch_U, batch_tgrid, batch_out
+    };
+#ifdef __APPLE__
+    if (n_batch >= 8) {
+        dispatch_apply_f((size_t)n_batch, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &ctx, batch_worker_c);
+        return;
+    }
+#endif
+    for (int i = 0; i < n_batch; i++) batch_worker_c(&ctx, (size_t)i);
 }

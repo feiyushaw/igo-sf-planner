@@ -5,7 +5,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .evaluation import EvaluationTracker
-from .fast_accel import can_use_native_fast_rollout, run_native_fast_rollout
+from .fast_accel import can_use_native_rollout, run_native_batch_rollout, run_native_rollout
 from .terminal_eval import evaluate_terminal, get_terminal_mode
 from .geometry import body_bounds_at, exact_obb_sat_gap_world, prep_world_obs, vehicle_box
 from .igo_v2_v5 import (
@@ -659,9 +659,9 @@ class MultiSatSolver:
         return {"u": [j, w + dw], "forecast": forecast, "limit": limit, "L": L, "lfNext": lf_next, "E": E, "K": K, "s1": s1, "s2": s2, "fb": fb, "ff": ff, "lo": lo, "hi": hi, "lead": 0.0 if brake else lead, "slew": dw / h}
 
     def rollout(self, initial: Dict[str, Any], env: Dict[str, Any], fast_mode: bool = False) -> Dict[str, Any]:
-        if can_use_native_fast_rollout(env, fast_mode):
+        if can_use_native_rollout(env, fast_mode):
             tm = get_terminal_mode(env["p"]) if self.is_ego_solver else 0
-            return run_native_fast_rollout(self, initial, env, tm, risk)
+            return run_native_rollout(self, initial, env, tm, risk, fast_mode=fast_mode)
         p, brake, m, end, last_vis_s = env["p"], bool(env.get("brake")), env["m"], env["end"], env["lastVisRefObsS"]
         X, U, t_grid = [], [], []
         x = list(initial["x"])
@@ -1727,6 +1727,19 @@ class MultiSatSolver:
         def eval_fast(la, va, ca):
             return self.rollout(initial, {**env_base, "pol": self.make_policy(k0, la, va, ca, rg, p["v_cruise"]), "brake": False}, True)
 
+        def eval_fast_batch(entries: List[Dict[str, Any]]) -> None:
+            if not entries:
+                return
+            if len(entries) >= 2 and can_use_native_rollout(env_base, True):
+                pols = [self.make_policy(k0, e["lA"], e["vA"], e["cA"], rg, p["v_cruise"]) for e in entries]
+                tm = get_terminal_mode(p) if self.is_ego_solver else 0
+                batch_res = run_native_batch_rollout(self, initial, env_base, pols, tm, risk)
+                for e, res in zip(entries, batch_res):
+                    e["res"] = res
+            else:
+                for e in entries:
+                    e["res"] = eval_fast(e["lA"], e["vA"], e["cA"])
+
         mean_exact = eval_exact(ml, mv, mc)
         best_exact = mean_exact if mean_exact["valid"] else None
         mod_mode = get_igo_moderation_mode(p) if self.is_ego_solver else 0
@@ -1828,10 +1841,11 @@ class MultiSatSolver:
         for it in range(n_iters):
             search_rounds += 1
             pop: List[Dict[str, Any]] = [elite]
+            pending: List[Dict[str, Any]] = []
             if it == 0 and peer and peer.get("weights"):
                 for dv in (0.0, -1.2, -3.8):
                     va = [clamp((x[2] + dv) / p["v_cruise"], V_LO, 1.0) if (k0 + i) * KNOT_DS <= start + 2.0 * x[2] + KNOT_DS else mv[i] for i in range(M)]
-                    pop.append({"lA": list(ml), "vA": va, "cA": list(mc), "res": eval_fast(ml, va, mc)})
+                    pending.append({"lA": list(ml), "vA": va, "cA": list(mc)})
             if best_exact and confirmed:
                 lead_cap = min(ceiling, lead_cap + 0.55)
                 base_p = best_exact["env"]["pol"]
@@ -1841,7 +1855,7 @@ class MultiSatSolver:
                         continue
                     ca = list(base_p["cArr"])
                     ca[1] = tv
-                    pop.append({"lA": list(base_p["lArr"]), "vA": list(base_p["vRatioArr"]), "cA": ca, "res": eval_fast(base_p["lArr"], base_p["vRatioArr"], ca)})
+                    pending.append({"lA": list(base_p["lArr"]), "vA": list(base_p["vRatioArr"]), "cA": ca})
             if predict_noise and it == 0 and best_exact and best_exact["first"] and best_exact["first"].get("forecast"):
                 base_p = best_exact["env"]["pol"]
                 fp = best_exact["first"]["forecast"]
@@ -1849,9 +1863,9 @@ class MultiSatSolver:
                     va = [fac if (k0 + i) * KNOT_DS <= start + fp["gap"] + KNOT_DS else base_p["vRatioArr"][i] for i in range(M)]
                     ca = list(base_p["cArr"])
                     ca[2] = clamp(ca[2] + (0.16 if fac < 1.0 else -0.10), C_LO[2], C_HI[2])
-                    pop.append({"lA": list(base_p["lArr"]), "vA": va, "cA": ca, "res": eval_fast(base_p["lArr"], va, ca)})
+                    pending.append({"lA": list(base_p["lArr"]), "vA": va, "cA": ca})
             if it > 0:
-                pop.append({"lA": list(ml), "vA": list(mv), "cA": list(mc), "res": eval_fast(ml, mv, mc), "_isMean": True})
+                pending.append({"lA": list(ml), "vA": list(mv), "cA": list(mc), "_isMean": True})
 
             if it == 0 and approach and (not comfortable or env_changed):
                 edge = blocker["s"] - blocker["aabbS"] - P_FRONT
@@ -1862,7 +1876,7 @@ class MultiSatSolver:
                     la = [x[1] + clamp(((k0 + i) * KNOT_DS - edge + sp_a) / sp_a, 0.0, 1.0) * (tL - x[1]) for i in range(M)]
                     ca = list(C_DEF)
                     ca[1] = min(lead_cap, mc[1])
-                    pop.append({"lA": la, "vA": [1.0] * M, "cA": ca, "res": eval_fast(la, [1.0] * M, ca)})
+                    pending.append({"lA": la, "vA": [1.0] * M, "cA": ca})
 
             if it == 0 and (not comfortable or env_changed):
                 lL, lR, lC = min(L_HI - 0.14, 2.45), max(L_LO + 0.14, -2.45), clamp(x[1], L_LO, L_HI)
@@ -1901,7 +1915,7 @@ class MultiSatSolver:
                     ca = list(c_sd)
                     ca[1] = min(lead_cap, ca[1])
                     va = [v0p] * M
-                    pop.append({"lA": la, "vA": va, "cA": ca, "res": eval_fast(la, va, ca)})
+                    pending.append({"lA": la, "vA": va, "cA": ca})
 
             n_pairs_u = (2 if comfortable else 4) if (peer and peer.get("slow")) else (2 if refine_noise else (4 if comfortable else (6 if holding_stop else N_PAIRS)))
             off_z = self.planTick * n_pairs_u if refine_noise else 0
@@ -1913,7 +1927,10 @@ class MultiSatSolver:
                     la = [clamp(ml[i] + sl[i] * gain * sgn * z_row[i % MAX_D], L_LO, L_HI) for i in range(M)]
                     va = [clamp(mv[i] + sv[i] * gain * (dzV0 if i < mid_k else dzV1), V_LO, V_HI) for i in range(M)]
                     ca = [clamp(mc[d] + sc[d] * gain * sgn * z_row[(M + 2 + d) % MAX_D], C_LO[d], lead_cap if d == 1 else C_HI[d]) for d in range(C_DIM)]
-                    pop.append({"lA": la, "vA": va, "cA": ca, "res": eval_fast(la, va, ca)})
+                    pending.append({"lA": la, "vA": va, "cA": ca})
+
+            eval_fast_batch(pending)
+            pop.extend(pending)
 
             for c in pop:
                 if c is not elite and c["res"]["valid"] and use_consist:

@@ -1,4 +1,4 @@
-"""Optional native C accelerator for IGO-SF fast_mode rollout (with seamless pure-Python fallback)."""
+"""Optional native C accelerator for IGO-SF rollout (fast + exact RK4 + 12-core GCD batch)."""
 
 import ctypes
 import math
@@ -113,6 +113,9 @@ class RolloutParamsC(ctypes.Structure):
         ("nav_right", ctypes.c_int), ("approach", ctypes.c_int), ("robust", ctypes.c_int),
         ("t_pre_use", ctypes.c_double),
         ("term_mode", ctypes.c_int), ("term_tail_sec", ctypes.c_double), ("term_beta", ctypes.c_double),
+        ("fast_mode", ctypes.c_int),
+        ("horizon_mode", ctypes.c_int),
+        ("fixed_t_plan", ctypes.c_double),
     ]
 
 
@@ -148,17 +151,32 @@ class RolloutOutC(ctypes.Structure):
         ("term_brake_mg", ctypes.c_double), ("term_tail_mg", ctypes.c_double),
         ("lyap_y1", ctypes.c_double), ("lyap_y2", ctypes.c_double), ("lyap_y3", ctypes.c_double),
         ("lyap_vlat", ctypes.c_double), ("lyap_vlon", ctypes.c_double),
+        ("n_tail", ctypes.c_int), ("n_brake", ctypes.c_int),
     ]
 
 
 _LIB = None
 _TRIED_LOAD = False
 
-# Reusable output buffers (avoid per-rollout allocations)
-_BUF_X = (ctypes.c_double * (321 * 6))()
-_BUF_U = (ctypes.c_double * (321 * 2))()
-_BUF_T = (ctypes.c_double * 321)()
+# Reusable output buffers for single rollout (fast + exact)
+_MAX_EX_PTS = 1201
+_MAX_FAST_PTS = 321
+_MAX_TAIL_PTS = 120
+_MAX_BRK_PTS = 400
+_BUF_X = (ctypes.c_double * (_MAX_EX_PTS * 6))()
+_BUF_U = (ctypes.c_double * (_MAX_EX_PTS * 2))()
+_BUF_T = (ctypes.c_double * _MAX_EX_PTS)()
+_BUF_TAIL_X = (ctypes.c_double * (_MAX_TAIL_PTS * 6))()
+_BUF_TAIL_T = (ctypes.c_double * _MAX_TAIL_PTS)()
+_BUF_BRK_X = (ctypes.c_double * (_MAX_BRK_PTS * 3))()
 _K_VEH = SAMPLE_SPEC.k_vehicle
+
+# Reusable dynamic batch buffers (resized on demand)
+_BATCH_CAP = 0
+_BATCH_X = None
+_BATCH_U = None
+_BATCH_T = None
+_BATCH_OUT = None
 
 # Cached ctypes road arrays (keyed by road cache identity + key + n)
 _ROAD_ARRAY_CACHE: Dict[Any, Any] = {}
@@ -178,16 +196,36 @@ def _load_lib():
                 )
         if _LIB_PATH.exists():
             lib = ctypes.CDLL(str(_LIB_PATH))
-            lib.fast_rollout_c.argtypes = [
+            lib.rollout_c.argtypes = [
                 ctypes.POINTER(ctypes.c_double), ctypes.c_double,
                 ctypes.POINTER(ctypes.c_double), ctypes.c_double,
                 ctypes.POINTER(RolloutParamsC), ctypes.POINTER(RoadC),
                 ctypes.POINTER(ObsC), ctypes.c_int,
                 ctypes.POINTER(PeerC), ctypes.POINTER(PolicyC),
-                ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-                ctypes.POINTER(ctypes.c_double), ctypes.POINTER(RolloutOutC),
+                ctypes.POINTER(ctypes.c_double), ctypes.c_int,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.c_int,
+                ctypes.POINTER(ctypes.c_double), ctypes.c_int,
+                ctypes.POINTER(RolloutOutC),
             ]
-            lib.fast_rollout_c.restype = None
+            lib.rollout_c.restype = None
+
+            lib.batch_rollout_c.argtypes = [
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_double), ctypes.c_double,
+                ctypes.POINTER(ctypes.c_double), ctypes.c_double,
+                ctypes.POINTER(RolloutParamsC), ctypes.POINTER(RoadC),
+                ctypes.POINTER(ObsC), ctypes.c_int,
+                ctypes.POINTER(PeerC),
+                ctypes.c_int, ctypes.c_int,
+                ctypes.c_double, ctypes.c_double, ctypes.c_int, ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(RolloutOutC),
+            ]
+            lib.batch_rollout_c.restype = None
             _LIB = lib
     except Exception:
         _LIB = None
@@ -196,6 +234,29 @@ def _load_lib():
 
 def is_native_available() -> bool:
     return _load_lib() is not None
+
+
+def _ensure_batch_buffers(n_batch: int):
+    global _BATCH_CAP, _BATCH_X, _BATCH_U, _BATCH_T, _BATCH_OUT
+    if n_batch <= _BATCH_CAP:
+        return
+    cap = max(64, n_batch)
+    _BATCH_CAP = cap
+    _BATCH_X = (ctypes.c_double * (cap * _MAX_FAST_PTS * 6))()
+    _BATCH_U = (ctypes.c_double * (cap * _MAX_FAST_PTS * 2))()
+    _BATCH_T = (ctypes.c_double * (cap * _MAX_FAST_PTS))()
+    _BATCH_OUT = (RolloutOutC * cap)()
+
+
+def _ensure_road_for_terminal(solver: Any, env: Dict[str, Any], term_mode: int) -> None:
+    if term_mode < 2 or solver.ad_road._is_straight:
+        return
+    p = env["p"]
+    t_tail = min(4.0, max(0.5, float(p.get("term_tail_sec", 2.0))))
+    v_c = max(1.0, float(p.get("v_cruise", 10.0)))
+    need_s = float(env["end"]) + max(35.0, (v_c + 4.0) * t_tail + 30.0)
+    if need_s > solver.ad_road.s_max - 5.0:
+        solver.ad_road.ensure(solver.get_road_type(), float(p.get("road_kappa", 0.0)), need_s + 20.0)
 
 
 def _get_road_c(road: Any, road_type: str, k_amp: float, turn_at: float) -> RoadC:
@@ -222,42 +283,43 @@ def _get_road_c(road: Any, road_type: str, k_amp: float, turn_at: float) -> Road
     return rd
 
 
-def can_use_native_fast_rollout(env: Dict[str, Any], fast_mode: bool) -> bool:
-    if not fast_mode or _load_lib() is None:
+def can_use_native_rollout(env: Dict[str, Any], fast_mode: bool = True) -> bool:
+    if _load_lib() is None:
         return False
     if env.get("brake") or env.get("predictNoise") or env.get("pass") or env.get("certifiedStop"):
         return False
     pol = env.get("pol")
-    if not pol:
-        return False
-    if pol.get("gates") or pol.get("exitCorridors") or pol.get("routeSeq") or pol.get("stopLine") or pol.get("bend") is not None:
-        return False
+    if pol is not None:
+        if pol.get("gates") or pol.get("exitCorridors") or pol.get("routeSeq") or pol.get("stopLine") or pol.get("bend") is not None:
+            return False
     if (env.get("p") or {}).get("turnAt"):
         return False
     return True
 
 
-def run_native_fast_rollout(
+def can_use_native_fast_rollout(env: Dict[str, Any], fast_mode: bool) -> bool:
+    return can_use_native_rollout(env, fast_mode)
+
+
+def _pack_common_c(
     solver: Any,
     initial: Dict[str, Any],
     env: Dict[str, Any],
     term_mode: int,
-    risk_fn: Any,
-) -> Dict[str, Any]:
-    lib = _load_lib()
+    fast_mode: bool,
+    t_pre_use: float,
+):
     p = env["p"]
     m = env["m"]
-    pol = env["pol"]
     peer = env.get("peer")
+
+    _ensure_road_for_terminal(solver, env, term_mode)
 
     x0_arr = (ctypes.c_double * 6)(*[float(v) for v in initial["x"]])
     b0_arr = (ctypes.c_double * 2)(float(initial["b"][0]), float(initial["b"][1]))
 
-    t_pre_use = (
-        solver.livePreRem
-        if solver.livePreRem > 0.01
-        else pol.get("tPreSteer", 0.0)
-    ) if ((not (peer and peer.get("straight"))) and not solver.preSteerDone and initial["x"][2] < 0.45) else 0.0
+    horizon_mode = int(round(float(p.get("igo_horizon_mode", 0))))
+    fixed_t_plan = float(p.get("term_plan_sec", 3.5))
 
     rp = RolloutParamsC(
         v_cruise=float(p["v_cruise"]),
@@ -292,6 +354,9 @@ def run_native_fast_rollout(
         term_mode=int(term_mode),
         term_tail_sec=float(p.get("term_tail_sec", 2.0)),
         term_beta=float(p.get("term_beta", 0.10)),
+        fast_mode=1 if fast_mode else 0,
+        horizon_mode=horizon_mode,
+        fixed_t_plan=fixed_t_plan,
     )
 
     rt_type = solver.get_road_type()
@@ -311,8 +376,7 @@ def run_native_fast_rollout(
         obs_arr[idx].l = float(o["l"])
 
     pc = PeerC()
-    # Keep refs alive across C call
-    _peer_bufs = []
+    peer_bufs: List[Any] = []
     if peer:
         pc.first = 1 if peer.get("first") else 0
         pc.straight = 1 if peer.get("straight") else 0
@@ -355,7 +419,7 @@ def run_native_fast_rollout(
                 bl = (ctypes.c_double * np)(*[float(ppath[j]["l"]) for j in range(np)])
                 bv = (ctypes.c_double * np)(*[float(ppath[j]["v"]) for j in range(np)])
                 be = (ctypes.c_double * np)(*[float(ppath[j]["e"]) for j in range(np)])
-                _peer_bufs.extend([bt, bs, bl, bv, be])
+                peer_bufs.extend([bt, bs, bl, bv, be])
                 pc.plan_t, pc.plan_s, pc.plan_l, pc.plan_v, pc.plan_e = bt, bs, bl, bv, be
             else:
                 pc.has_plan = 0
@@ -364,31 +428,31 @@ def run_native_fast_rollout(
                 pc.v0 = float(peer.get("v0", 0.0))
                 pc.e0 = float(peer.get("e0", 0.0))
 
-    M = pol["M"]
-    rg = pol["rg"]
-    l_buf = (ctypes.c_double * M)(*pol["lArr"])
-    v_buf = (ctypes.c_double * M)(*pol["vKnot"])
-    rg_buf = (ctypes.c_double * rg["n"])(*rg["vCap"])
-    pol_c = PolicyC(
-        k0=int(pol["k0"]), M=int(M),
-        l_arr=l_buf, v_knot=v_buf,
-        rg_s0=float(rg["s0"]), rg_gds=float(rg["gDs"]), rg_n=int(rg["n"]), rg_vcap=rg_buf,
-    )
-    for d in range(9):
-        pol_c.c[d] = float(pol["cArr"][d])
+    return x0_arr, b0_arr, rp, rd, obs_arr, n_obs, pc, peer_bufs
 
-    out = RolloutOutC()
-    lib.fast_rollout_c(
-        x0_arr, float(initial["w"]), b0_arr, float(initial["lf"]),
-        ctypes.byref(rp), ctypes.byref(rd), obs_arr, n_obs,
-        ctypes.byref(pc), ctypes.byref(pol_c),
-        _BUF_X, _BUF_U, _BUF_T, ctypes.byref(out),
-    )
 
+def _unpack_rollout_result(
+    solver: Any,
+    env: Dict[str, Any],
+    term_mode: int,
+    risk_fn: Any,
+    out: RolloutOutC,
+    buf_X: Any,
+    buf_U: Any,
+    buf_T: Any,
+    pt_offset: int,
+    tail_X: Any = None,
+    tail_T: Any = None,
+    brk_X: Any = None,
+) -> Dict[str, Any]:
+    p = env["p"]
+    m = env["m"]
     n_st = out.n_steps
-    X = [[_BUF_X[i * 6 + j] for j in range(6)] for i in range(n_st)]
-    U = [[_BUF_U[i * 2], _BUF_U[i * 2 + 1]] for i in range(max(0, n_st - 1))]
-    t_grid = [_BUF_T[i] for i in range(n_st)]
+    x_off = pt_offset * 6
+    u_off = pt_offset * 2
+    X = [[buf_X[x_off + i * 6 + j] for j in range(6)] for i in range(n_st)]
+    U = [[buf_U[u_off + i * 2], buf_U[u_off + i * 2 + 1]] for i in range(max(0, n_st - 1))]
+    t_grid = [buf_T[pt_offset + i] for i in range(n_st)]
     x_end = X[-1]
     rem_s = max(0.0, env["end"] - x_end[0])
     end_rt = max(0.0, (AD_RIGHT_TURN_DIV_L + 0.35) - x_end[1])
@@ -420,6 +484,24 @@ def run_native_fast_rollout(
             "obsS": out.fail_obs_s if out.fail_has_obs else None,
             "curbSide": out.fail_curb_side,
         }
+
+    term_tail: List[List[float]] = []
+    tail_t_grid: List[float] = []
+    brake_cert: List[List[float]] = []
+    if tail_X is not None and out.n_tail > 0:
+        for i in range(out.n_tail):
+            base = i * 6
+            term_tail.append([
+                round(tail_X[base], 3), round(tail_X[base + 1], 3),
+                round(tail_X[base + 2], 3), round(tail_X[base + 3], 3),
+                round(tail_X[base + 4], 4), round(tail_X[base + 5], 4),
+            ])
+            tail_t_grid.append(round(tail_T[i], 4))
+    if brk_X is not None and out.n_brake > 0:
+        for i in range(out.n_brake):
+            base = i * 3
+            brake_cert.append([round(brk_X[base], 3), round(brk_X[base + 1], 3), round(brk_X[base + 2], 3)])
+
     term_diag = {
         "mode": term_mode,
         "terminalCost": round(out.term_cost, 4),
@@ -429,7 +511,9 @@ def run_native_fast_rollout(
         "brakeSafe": bool(out.term_brake_safe),
         "brakeMinGap": round(out.term_brake_mg, 3) if math.isfinite(out.term_brake_mg) else None,
         "tailMinGap": round(out.term_tail_mg, 3) if math.isfinite(out.term_tail_mg) else None,
-        "terminalTail": [], "tailTGrid": [], "brakeCertTraj": [],
+        "terminalTail": term_tail,
+        "tailTGrid": tail_t_grid,
+        "brakeCertTraj": brake_cert,
         "lyap": {
             "v_res": out.term_v_res, "y1": out.lyap_y1, "y2": out.lyap_y2, "y3": out.lyap_y3,
             "v_lat": out.lyap_vlat, "v_lon": out.lyap_vlon,
@@ -451,3 +535,140 @@ def run_native_fast_rollout(
             "peakAy": {"val": out.peak, "s": out.ay_s, "t": out.ay_t, "l": out.ay_l, "v": out.ay_v, "k": out.ay_k},
         },
     }
+
+
+def run_native_rollout(
+    solver: Any,
+    initial: Dict[str, Any],
+    env: Dict[str, Any],
+    term_mode: int,
+    risk_fn: Any,
+    fast_mode: bool = True,
+) -> Dict[str, Any]:
+    lib = _load_lib()
+    pol = env["pol"]
+    peer = env.get("peer")
+
+    t_pre_use = (
+        solver.livePreRem
+        if solver.livePreRem > 0.01
+        else pol.get("tPreSteer", 0.0)
+    ) if ((not (peer and peer.get("straight"))) and not solver.preSteerDone and initial["x"][2] < 0.45) else 0.0
+
+    x0_arr, b0_arr, rp, rd, obs_arr, n_obs, pc, _peer_bufs = _pack_common_c(
+        solver, initial, env, term_mode, fast_mode, t_pre_use
+    )
+
+    M = pol["M"]
+    rg = pol["rg"]
+    l_buf = (ctypes.c_double * M)(*pol["lArr"])
+    v_buf = (ctypes.c_double * M)(*pol["vKnot"])
+    rg_buf = (ctypes.c_double * rg["n"])(*rg["vCap"])
+    pol_c = PolicyC(
+        k0=int(pol["k0"]), M=int(M),
+        l_arr=l_buf, v_knot=v_buf,
+        rg_s0=float(rg["s0"]), rg_gds=float(rg["gDs"]), rg_n=int(rg["n"]), rg_vcap=rg_buf,
+    )
+    for d in range(9):
+        pol_c.c[d] = float(pol["cArr"][d])
+
+    out = RolloutOutC()
+    max_pts = _MAX_FAST_PTS if fast_mode else _MAX_EX_PTS
+    tail_x_ptr = None if fast_mode else _BUF_TAIL_X
+    tail_t_ptr = None if fast_mode else _BUF_TAIL_T
+    brk_x_ptr = None if fast_mode else _BUF_BRK_X
+    lib.rollout_c(
+        x0_arr, float(initial["w"]), b0_arr, float(initial["lf"]),
+        ctypes.byref(rp), ctypes.byref(rd), obs_arr, n_obs,
+        ctypes.byref(pc), ctypes.byref(pol_c),
+        _BUF_X, max_pts, _BUF_U, _BUF_T,
+        tail_x_ptr, tail_t_ptr, 0 if fast_mode else _MAX_TAIL_PTS,
+        brk_x_ptr, 0 if fast_mode else _MAX_BRK_PTS,
+        ctypes.byref(out),
+    )
+
+    return _unpack_rollout_result(
+        solver, env, term_mode, risk_fn, out,
+        _BUF_X, _BUF_U, _BUF_T, 0,
+        tail_X=None if fast_mode else _BUF_TAIL_X,
+        tail_T=None if fast_mode else _BUF_TAIL_T,
+        brk_X=None if fast_mode else _BUF_BRK_X,
+    )
+
+
+def run_native_fast_rollout(
+    solver: Any,
+    initial: Dict[str, Any],
+    env: Dict[str, Any],
+    term_mode: int,
+    risk_fn: Any,
+) -> Dict[str, Any]:
+    return run_native_rollout(solver, initial, env, term_mode, risk_fn, fast_mode=True)
+
+
+def run_native_batch_rollout(
+    solver: Any,
+    initial: Dict[str, Any],
+    env_base: Dict[str, Any],
+    pols: Sequence[Dict[str, Any]],
+    term_mode: int,
+    risk_fn: Any,
+) -> List[Dict[str, Any]]:
+    """Evaluate a batch of fast-mode policies in 1 C call across all CPU cores (GCD)."""
+    n_batch = len(pols)
+    if n_batch == 0:
+        return []
+    lib = _load_lib()
+    peer = env_base.get("peer")
+    can_pre = (not (peer and peer.get("straight"))) and not solver.preSteerDone and initial["x"][2] < 0.45
+    if not can_pre:
+        t_pre_sentinel = 0.0
+    elif solver.livePreRem > 0.01:
+        t_pre_sentinel = float(solver.livePreRem)
+    else:
+        t_pre_sentinel = -1.0  # tells C worker to use pol.c[7] (tPreSteer)
+
+    x0_arr, b0_arr, rp, rd, obs_arr, n_obs, pc, _peer_bufs = _pack_common_c(
+        solver, initial, env_base, term_mode, True, t_pre_sentinel
+    )
+
+    p0 = pols[0]
+    k0 = int(p0["k0"])
+    M = int(p0["M"])
+    rg = p0["rg"]
+    rg_buf = (ctypes.c_double * rg["n"])(*rg["vCap"])
+
+    flat_l: List[float] = []
+    flat_vk: List[float] = []
+    flat_c: List[float] = []
+    for pol in pols:
+        flat_l.extend(pol["lArr"])
+        flat_vk.extend(pol["vKnot"])
+        flat_c.extend(pol["cArr"])
+
+    bl_arr = (ctypes.c_double * (n_batch * M))(*flat_l)
+    bvk_arr = (ctypes.c_double * (n_batch * M))(*flat_vk)
+    bc_arr = (ctypes.c_double * (n_batch * 9))(*flat_c)
+
+    _ensure_batch_buffers(n_batch)
+    lib.batch_rollout_c(
+        n_batch,
+        x0_arr, float(initial["w"]), b0_arr, float(initial["lf"]),
+        ctypes.byref(rp), ctypes.byref(rd), obs_arr, n_obs,
+        ctypes.byref(pc),
+        k0, M, float(rg["s0"]), float(rg["gDs"]), int(rg["n"]), rg_buf,
+        bl_arr, bvk_arr, bc_arr,
+        _MAX_FAST_PTS,
+        _BATCH_X, _BATCH_U, _BATCH_T, _BATCH_OUT,
+    )
+
+    results: List[Dict[str, Any]] = []
+    for i, pol in enumerate(pols):
+        env_i = {**env_base, "pol": pol, "brake": False}
+        results.append(
+            _unpack_rollout_result(
+                solver, env_i, term_mode, risk_fn, _BATCH_OUT[i],
+                _BATCH_X, _BATCH_U, _BATCH_T, i * _MAX_FAST_PTS,
+            )
+        )
+    return results
