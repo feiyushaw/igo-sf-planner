@@ -5,7 +5,7 @@
   // 1:1 Workbench View & Interaction Client (100% backed by Python WorkbenchEngine)
   // =========================================================================
   const Sample_Spec = Object.freeze({
-    len: 4.55, wid: 1.85, wheelbase: 2.80, frontOverhang: 0.375, rearOverhang: 1.375,
+    len: 4.0, wid: 1.55, wheelbase: 2.55, frontOverhang: 0.625, rearOverhang: 0.825,
     maxSteerDeg: 470, steerRatio: 15.0,
     get frontReach() { return this.wheelbase + this.frontOverhang; },
     get comOffset() { return this.len * 0.5 - this.rearOverhang; },
@@ -175,9 +175,12 @@
   let controllers = [];
   let paramsDef = [];
   let presets = [];
+  let currentPresetIdx = 0;
   let currentCtrl = 'multi_sat_fwd';
   let params = {};
   let evalScales = {};
+  let snapshotCache = new Map();
+  let evalCache = new Map();
   let adObsState = {
     mode: 'sudden', roadType: 'straight', autoSpawn: true,
     avoided: 0, collisions: 0, curMinDist: Infinity, collidingNow: false,
@@ -195,6 +198,22 @@
   let speedMul = 1.0;
   let stepInFlight = false;
   let requestEpoch = 0;
+  let lastPumpTs = 0;
+  let simAccumSec = 0;
+  let fpsFrameTimes = [];
+
+  function resolveSnapshot(rec) {
+    if (!rec) return null;
+    if (rec.snapshot) return rec.snapshot;
+    if (rec.snapshotId != null) return snapshotCache.get(rec.snapshotId) || null;
+    return null;
+  }
+  function resolveEval(rec) {
+    if (!rec) return null;
+    if (rec.evaluation) return rec.evaluation;
+    if (rec.evalRef != null) return evalCache.get(rec.evalRef) || null;
+    return null;
+  }
 
   function interpTrajAtTau(X, tGrid, tau) {
     if (!X || !X.length || !tGrid || !tGrid.length) return null;
@@ -214,7 +233,7 @@
 
   function getViewContext(rec) {
     const isHist = viewIdx < simData.length - 1;
-    const snap = rec?.snapshot || null;
+    const snap = resolveSnapshot(rec);
     if (isHist && snap) {
       const best = snap.egoTraj?.length ? {
         branchId: snap.manifoldSummary?.branchId || 'IGO-μ',
@@ -1299,8 +1318,9 @@
         }
         ctx.restore();
       }
-      if (rec.evaluation) {
-        const z = rec.evaluation, att = z.attention;
+      const resolvedEval = resolveEval(rec);
+      if (resolvedEval) {
+        const z = resolvedEval, att = z.attention;
         const pct = (...keys) => Math.round(100 * Math.max(...keys.map((k) => att[k] ?? 0))) + '%';
         const line = (ch.noise ? 94 : 64) + (rec.pair ? 30 + (rec.pair.local ? 15 : 0) + (rec.pair.flowMode ? 15 : 0) : 0);
         ctx.save(); ctx.fillStyle = '#475569';
@@ -1539,7 +1559,7 @@
   evalSelect.innerHTML = Object.entries(evaluationNames).map(([k, name]) => `<option data-term value="${k}">${name}</option>`).join('');
   function drawEvaluationHistory() {
     const box = document.getElementById('evalBox'), rec = simData[viewIdx];
-    const z = rec?.evaluation;
+    const z = resolveEval(rec);
     box.hidden = !z || currentCtrl !== 'multi_sat_fwd';
     if (box.hidden || !box.open) return;
     const k = evalSelect.value || 'gapRisk', r = z.rates[k];
@@ -1559,7 +1579,7 @@
       g.strokeStyle = color; g.lineWidth = 3; g.beginPath();
       let first = true;
       for (let i = viewIdx; i >= 0 && rec.t - simData[i].t <= 6; i--) {
-        const q = simData[i].evaluation;
+        const q = resolveEval(simData[i]);
         if (!q) break;
         const x = 540 - 90 * (rec.t - simData[i].t), y = 136 - 128 * (q[field]?.[k] ?? 0);
         if (first) g.moveTo(x, y); else g.lineTo(x, y);
@@ -1995,9 +2015,27 @@
     }
   }
 
+  const presetSelect = document.getElementById('presetSelect');
+  const termModeSelect = document.getElementById('termModeSelect');
+  const btnSwitchOriginal = document.getElementById('btnSwitchOriginal');
+
+  async function loadPresetByIndex(idx) {
+    initExtArrow();
+    horizonTau = 0.0;
+    document.getElementById('lastClickYaw').textContent = '';
+    await postApi('/api/preset', { index: idx }, true);
+    renderControllers();
+    renderAllLayerParams();
+    renderScopeHeaders();
+    playing = true;
+    lastPumpTs = 0; simAccumSec = 0;
+    updatePlayUI();
+  }
+
   function renderPresets() {
     const box = document.getElementById('presetGrid');
     box.innerHTML = '';
+    if (presetSelect) presetSelect.replaceChildren();
     presets.forEach((pr) => {
       const btn = document.createElement('button');
       btn.className = 'preset-btn';
@@ -2005,17 +2043,26 @@
       bindTerm(primary, pr.name);
       bindTerm(secondary, pr.sub);
       btn.append(primary, secondary);
-      btn.addEventListener('click', async () => {
-        initExtArrow();
-        document.getElementById('lastClickYaw').textContent = '';
-        await postApi('/api/preset', { index: pr.index }, true);
-        renderControllers();
-        renderAllLayerParams();
-        renderScopeHeaders();
-        playing = true;
-        updatePlayUI();
-      });
+      btn.addEventListener('click', () => loadPresetByIndex(pr.index));
       box.appendChild(btn);
+      if (presetSelect) {
+        const opt = new Option(`#${pr.index} ${displayText(pr.name)}`, String(pr.index));
+        presetSelect.add(opt);
+      }
+    });
+    if (presetSelect) presetSelect.value = String(currentPresetIdx);
+    if (btnSwitchOriginal) btnSwitchOriginal.href = `/original#ad_bypass:${currentPresetIdx}`;
+  }
+  if (presetSelect) {
+    presetSelect.addEventListener('change', () => loadPresetByIndex(Number(presetSelect.value) || 0));
+  }
+  if (termModeSelect) {
+    termModeSelect.addEventListener('change', async () => {
+      const mode = clampVal(Number(termModeSelect.value), 0, 3);
+      if (mode === getModeNum('igo_terminal_mode', 0, 3)) return;
+      horizonTau = 0.0;
+      await postApi('/api/param', { key: 'igo_terminal_mode', val: mode, reset: true }, true);
+      renderLayerGroup('methodParams', 'method');
     });
   }
 
@@ -2148,11 +2195,14 @@
 
   function syncTermUI() {
     const box = document.getElementById('igoTermBox');
-    if (!box) return;
     const visible = currentCtrl === 'multi_sat_fwd';
-    box.hidden = !visible;
-    if (!visible) return;
+    if (box) box.hidden = !visible;
     const mode = getModeNum('igo_terminal_mode', 0, 3);
+    if (termModeSelect) {
+      termModeSelect.disabled = !visible;
+      termModeSelect.value = String(mode);
+    }
+    if (!visible || !box) return;
     document.querySelectorAll('#igoTermGroup .mod-btn').forEach((btn) => {
       const selected = Number(btn.dataset.termMode) === mode;
       btn.classList.toggle('active', selected);
@@ -2252,6 +2302,11 @@
     if (data.controllers) controllers = data.controllers;
     if (data.paramsDef) paramsDef = data.paramsDef;
     if (data.presets) presets = data.presets;
+    if (data.presetIdx != null) {
+      currentPresetIdx = Number(data.presetIdx);
+      if (presetSelect) presetSelect.value = String(currentPresetIdx);
+      if (btnSwitchOriginal) btnSwitchOriginal.href = `/original#ad_bypass:${currentPresetIdx}`;
+    }
     if (data.ctrl) currentCtrl = data.ctrl;
     if (data.params) params = data.params;
     if (data.evalScales) evalScales = data.evalScales;
@@ -2274,6 +2329,14 @@
     cbfRefPts = data.cbfRefPts || null;
 
     if (Array.isArray(data.recs)) {
+      if (!data.incremental) {
+        snapshotCache.clear();
+        evalCache.clear();
+      }
+      for (const r of data.recs) {
+        if (r.snapshot && r.snapshotId != null) snapshotCache.set(r.snapshotId, r.snapshot);
+        if (r.evaluation && r.evalRef != null) evalCache.set(r.evalRef, r.evaluation);
+      }
       if (data.incremental && simData.length > 0) {
         for (const r of data.recs) {
           if (r.seq > lastSeq) {
@@ -2282,7 +2345,13 @@
           }
         }
         const minKeepT = simData[simData.length - 1].t - MAX_HIST_SEC;
-        while (simData.length > 2 && simData[0].t < minKeepT) simData.shift();
+        while (simData.length > 2 && simData[0].t < minKeepT) {
+          const old = simData.shift();
+          if (old?.snapshotId != null && simData[0]?.snapshotId !== old.snapshotId) {
+            snapshotCache.delete(old.snapshotId);
+            evalCache.delete(old.snapshotId);
+          }
+        }
       } else {
         simData = data.recs.slice();
         lastSeq = simData.length ? simData[simData.length - 1].seq : -1;
@@ -2665,22 +2734,42 @@
   }
   window.addEventListener('resize', redrawAll);
 
-  // ---- Serialized Real-Time Step Pump to Python Backend ----
-  async function pumpLoop() {
-    if (playing && !stepInFlight) {
-      stepInFlight = true;
-      const nSteps = speedMul >= 1.8 ? 12 : (speedMul <= 0.6 ? 4 : 8);
-      const ef = getActiveExtForce();
-      if (ef) {
-        const dtChunk = nSteps * 0.005;
-        extArrow.activeDur += dtChunk;
-        if (extArrow.pulseLeft > 0) {
-          extArrow.pulseLeft = Math.max(0, extArrow.pulseLeft - dtChunk);
-          if (extArrow.pulseLeft === 0 && !extArrow.active) extArrow.activeDur = 0;
+  // ---- Wall-Clock Paced 50 FPS Step Pump to C-Accelerated Python Backend ----
+  function updatePerfBadge(tsNow) {
+    fpsFrameTimes.push(tsNow);
+    while (fpsFrameTimes.length > 1 && tsNow - fpsFrameTimes[0] > 1000) fpsFrameTimes.shift();
+    const el = document.getElementById('perfBadge');
+    if (!el) return;
+    const fps = fpsFrameTimes.length >= 2
+      ? Math.round((fpsFrameTimes.length - 1) * 1000 / Math.max(1, tsNow - fpsFrameTimes[0]))
+      : 0;
+    const sm = adPlanner.lastPlan?.solveMs;
+    el.textContent = `${fps} FPS${Number.isFinite(sm) ? ' · ' + sm.toFixed(1) + 'ms' : ''}`;
+  }
+
+  async function pumpLoop(ts) {
+    if (!lastPumpTs) lastPumpTs = ts;
+    const realDt = Math.min(0.06, Math.max(0, (ts - lastPumpTs) / 1000));
+    lastPumpTs = ts;
+    if (playing) {
+      simAccumSec = Math.min(0.12, simAccumSec + realDt * speedMul);
+      if (!stepInFlight && simAccumSec >= 0.02) {
+        stepInFlight = true;
+        const nSteps = clampVal(Math.round(simAccumSec / 0.005), 4, 24);
+        simAccumSec = Math.max(0, simAccumSec - nSteps * 0.005);
+        const ef = getActiveExtForce();
+        if (ef) {
+          const dtChunk = nSteps * 0.005;
+          extArrow.activeDur += dtChunk;
+          if (extArrow.pulseLeft > 0) {
+            extArrow.pulseLeft = Math.max(0, extArrow.pulseLeft - dtChunk);
+            if (extArrow.pulseLeft === 0 && !extArrow.active) extArrow.activeDur = 0;
+          }
         }
+        await postApi('/api/step', { steps: nSteps, extForce: ef });
+        updatePerfBadge(performance.now());
+        stepInFlight = false;
       }
-      await postApi('/api/step', { steps: nSteps, extForce: ef });
-      stepInFlight = false;
     }
     requestAnimationFrame(pumpLoop);
   }

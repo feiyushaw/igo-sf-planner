@@ -55,8 +55,7 @@ class VehicleSpec:
 
     @property
     def k_vehicle(self) -> float:
-        front_deg = self.max_steer_deg / self.steer_ratio
-        return math.tan(math.radians(front_deg)) / self.wheelbase
+        return math.tan(math.radians(self.max_steer_deg / self.steer_ratio)) / self.wheelbase
 
     @property
     def min_turn_radius(self) -> float:
@@ -64,10 +63,14 @@ class VehicleSpec:
 
 
 SAMPLE_SPEC = VehicleSpec()
+_SAMPLE_K_VEHICLE: float = SAMPLE_SPEC.k_vehicle
 
 
 def curvature_limit(p: Dict[str, Any]) -> float:
-    return min(SAMPLE_SPEC.k_vehicle, max(0.0, float(p.get("k_max", DEFAULT_K_MAX))))
+    val = float(p.get("k_max", DEFAULT_K_MAX))
+    if val <= 0.0:
+        return 0.0
+    return _SAMPLE_K_VEHICLE if val > _SAMPLE_K_VEHICLE else val
 
 
 def sample_steer_wheel_deg(kap: float) -> float:

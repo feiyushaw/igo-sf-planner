@@ -96,6 +96,8 @@ class WorkbenchEngine:
         self._prev_published_t: float = 0.0
         self._cached_plan_key: Any = None
         self._cached_plan_ui: Optional[Dict[str, Any]] = None
+        self._snap_seq: int = 0
+        self._last_snap_sig: Any = None
 
         self.ad_multi_sat = MultiSatSolver(
             get_runtime=lambda: self.rt,
@@ -691,41 +693,53 @@ class WorkbenchEngine:
         agents = self._refresh_published_agents()
         term_diag = (lp["best"].get("terminalDiag") if lp else None)
         best_terms = (lp["best"].get("terms") if lp else None)
-        # Keep per-frame snapshot lean (cap candidate fan to 12 and stride brake cert trajectory)
-        snap_plan = None
-        if plan_ui:
-            snap_plan = {
-                "solveMs": plan_ui["solveMs"],
-                "sSight": plan_ui["sSight"],
-                "best": plan_ui["best"],
-                "candidates": plan_ui["candidates"][:12],
-            }
-        snap_term = term_diag
-        if term_diag and len(term_diag.get("brakeCertTraj") or []) > 28:
-            bct = term_diag["brakeCertTraj"]
-            stride = max(1, len(bct) // 24)
-            snap_term = {**term_diag, "brakeCertTraj": [bct[i] for i in range(0, len(bct), stride)] + [bct[-1]]}
-        snapshot = build_plan_snapshot(
-            frame_id=self._rec_seq,
-            sim_time=self.rt["t"],
-            ego_state=self.rt["s"],
-            obs_list=self.ad_obs_state["list"],
-            ext_force=self.ext_force,
-            serialized_plan=snap_plan,
-            interactive_agents=agents,
-            cost_terms=best_terms,
-            terminal_diag=snap_term,
-        )
+        obs_sig = tuple((o["id"], round(o["s"], 1), round(o["l"], 1), o["collided"]) for o in self.ad_obs_state["list"])
+        ef_sig = (round(self.ext_force["fx"], 2), round(self.ext_force["fy"], 2)) if self.ext_force else None
+        snap_sig = (self.ad_planner.get("lastPlanStep"), self.current_ctrl, obs_sig, ef_sig)
+        emit_full_snap = (snap_sig != self._last_snap_sig) or (self._rec_seq == 1)
+
+        if emit_full_snap:
+            self._snap_seq += 1
+            self._last_snap_sig = snap_sig
+            snap_plan = None
+            if plan_ui:
+                snap_plan = {
+                    "solveMs": plan_ui["solveMs"],
+                    "sSight": plan_ui["sSight"],
+                    "best": plan_ui["best"],
+                    "candidates": plan_ui["candidates"][:10],
+                }
+            snap_term = term_diag
+            if term_diag and len(term_diag.get("brakeCertTraj") or []) > 28:
+                bct = term_diag["brakeCertTraj"]
+                stride = max(1, len(bct) // 24)
+                snap_term = {**term_diag, "brakeCertTraj": [bct[i] for i in range(0, len(bct), stride)] + [bct[-1]]}
+            snapshot = build_plan_snapshot(
+                frame_id=self._snap_seq,
+                sim_time=self.rt["t"],
+                ego_state=self.rt["s"],
+                obs_list=self.ad_obs_state["list"],
+                ext_force=self.ext_force,
+                serialized_plan=snap_plan,
+                interactive_agents=agents,
+                cost_terms=best_terms,
+                terminal_diag=snap_term,
+            )
+            snap_payload: Dict[str, Any] = {"snapshotId": self._snap_seq, "snapshot": snapshot}
+        else:
+            snap_payload = {"snapshotId": self._snap_seq}
+
         rec = {
             "seq": self._rec_seq,
             "t": self.rt["t"],
-            "evaluation": ch.get("evaluation"),
+            "evaluation": ch.get("evaluation") if emit_full_snap else None,
+            "evalRef": self._snap_seq,
             "moderation": snapshot_moderation_stats(self.ad_planner["moderationStats"], ch.get("moderationFrame")) if is_igo else None,
             "focus": snapshot_focus_stats(self.ad_planner["focusStats"], ch.get("focusFrame")) if is_igo else None,
             "weave": snapshot_weave_stats(self.ad_planner["weaveStats"], ch.get("weaveFrame")) if is_igo else None,
             "route": snapshot_route_stats(self.ad_planner["routeStats"], ch.get("routeFrame")) if is_igo else None,
             "guidance": snapshot_guidance_stats(self.ad_planner["guidanceStats"], ch.get("guidanceFrame")) if is_igo else None,
-            "snapshot": snapshot,
+            **snap_payload,
             "pair": self._pair_sample(),
             "s": list(self.rt["s"]),
             "obs": list(self.rt["obs"]),
@@ -890,6 +904,8 @@ class WorkbenchEngine:
         self._prev_published_t = 0.0
         self._cached_plan_key = None
         self._cached_plan_ui = None
+        self._snap_seq = 0
+        self._last_snap_sig = None
         init_real = apply_act_err([0.0, 0.0] if act_d > 0 else self.rt["actState"], gain_sc, act_bias)
         self._push_sample(init_real)
 

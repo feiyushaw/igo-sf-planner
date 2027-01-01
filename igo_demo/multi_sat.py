@@ -5,6 +5,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .evaluation import EvaluationTracker
+from .fast_accel import can_use_native_fast_rollout, run_native_fast_rollout
 from .terminal_eval import evaluate_terminal, get_terminal_mode
 from .geometry import body_bounds_at, exact_obb_sat_gap_world, prep_world_obs, vehicle_box
 from .igo_v2_v5 import (
@@ -658,6 +659,9 @@ class MultiSatSolver:
         return {"u": [j, w + dw], "forecast": forecast, "limit": limit, "L": L, "lfNext": lf_next, "E": E, "K": K, "s1": s1, "s2": s2, "fb": fb, "ff": ff, "lo": lo, "hi": hi, "lead": 0.0 if brake else lead, "slew": dw / h}
 
     def rollout(self, initial: Dict[str, Any], env: Dict[str, Any], fast_mode: bool = False) -> Dict[str, Any]:
+        if can_use_native_fast_rollout(env, fast_mode):
+            tm = get_terminal_mode(env["p"]) if self.is_ego_solver else 0
+            return run_native_fast_rollout(self, initial, env, tm, risk)
         p, brake, m, end, last_vis_s = env["p"], bool(env.get("brake")), env["m"], env["end"], env["lastVisRefObsS"]
         X, U, t_grid = [], [], []
         x = list(initial["x"])

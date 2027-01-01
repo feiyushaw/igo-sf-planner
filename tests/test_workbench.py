@@ -110,6 +110,9 @@ class TestWorkbenchParity(unittest.TestCase):
         js = get_raw("/workbench_client.js").decode("utf-8")
         self.assertIn("drawSampleSteeringWheelGauge", js)
 
+        orig_html = get_raw("/original").decode("utf-8")
+        self.assertIn("切回 Python 增强版", orig_html)
+
         init_data = json.loads(get_raw("/api/init").decode("utf-8"))
         self.assertEqual(len(init_data["presets"]), 33)
         self.assertEqual(len(init_data["controllers"]), 4)
@@ -181,6 +184,32 @@ class TestWorkbenchParity(unittest.TestCase):
         self.assertEqual(st_v5["params"]["igo_bay_use"], 0)
         st_rst = post_json("/api/reset", {"preserveAuto": True})
         self.assertAlmostEqual(st_rst["t"], 0.0, places=4)
+
+
+    def test_native_c_accelerator_parity(self) -> None:
+        from igo_demo import fast_accel
+        from igo_demo.multi_sat import risk
+
+        if not fast_accel.is_native_available():
+            self.skipTest("Native C accelerator not available")
+        for preset in (0, 2, 3, 8, 13):
+            eng = WorkbenchEngine(preset_index=preset)
+            eng.step_many(10)
+            sol = eng.ad_multi_sat
+            best = eng.ad_planner["lastPlan"]["best"]
+            env = best["env"]
+            init = sol.predict(eng.rt["obs"], env["p"], eng.rt["step"], eng.ad_planner, True)
+            saved = fast_accel._LIB
+            fast_accel._LIB = None
+            try:
+                r_py = sol.rollout(init, env, fast_mode=True)
+            finally:
+                fast_accel._LIB = saved
+            r_c = fast_accel.run_native_fast_rollout(sol, init, env, 0, risk)
+            self.assertEqual(r_py["valid"], r_c["valid"], f"Preset #{preset} valid mismatch")
+            self.assertEqual(len(r_py["X"]), len(r_c["X"]), f"Preset #{preset} step count mismatch")
+            self.assertLess(abs(r_py["branchScore"] - r_c["branchScore"]), 1e-9, f"Preset #{preset} score mismatch")
+            self.assertLess(abs(r_py["minGap"] - r_c["minGap"]), 1e-9, f"Preset #{preset} minGap mismatch")
 
 
 if __name__ == "__main__":

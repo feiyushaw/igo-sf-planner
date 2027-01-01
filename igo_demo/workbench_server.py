@@ -14,6 +14,7 @@ from .workbench import WorkbenchEngine
 
 UI_HTML_PATH = Path(__file__).resolve().parent / "workbench_ui.html"
 UI_JS_PATH = Path(__file__).resolve().parent / "workbench_client.js"
+ORIG_HTML_PATH = Path(__file__).resolve().parent.parent / "自动驾驶避障试验台.html"
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
@@ -53,6 +54,18 @@ def dispatch_request(
                 if not UI_JS_PATH.exists():
                     return _json_response({"error": "workbench_client.js not found"}, HTTPStatus.NOT_FOUND)
                 return int(HTTPStatus.OK), "application/javascript; charset=utf-8", UI_JS_PATH.read_bytes()
+            if path == "/original":
+                if not ORIG_HTML_PATH.exists():
+                    return _json_response({"error": "Original HTML not found"}, HTTPStatus.NOT_FOUND)
+                html_text = ORIG_HTML_PATH.read_text(encoding="utf-8")
+                switch_pill = (
+                    '<a href="/" onclick="this.href=\'/\';if(location.hash)this.href=\'/\'+location.hash;" '
+                    'style="position:fixed;right:12px;bottom:10px;z-index:9999;background:#0f766e;color:#fff;'
+                    'padding:5px 11px;border-radius:14px;font:bold 11px sans-serif;text-decoration:none;'
+                    'box-shadow:0 2px 8px rgba(0,0,0,0.28);">← 切回 Python 增强版 (路线1+2)</a>\n</body>'
+                )
+                html_text = html_text.replace("</body>", switch_pill, 1)
+                return int(HTTPStatus.OK), "text/html; charset=utf-8", html_text.encode("utf-8")
             if path == "/api/init":
                 qs = parse_qs(parsed.query)
                 with state.lock:

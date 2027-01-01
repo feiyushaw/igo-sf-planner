@@ -1008,6 +1008,21 @@
       <select id="controllerSelect" aria-label="当前算法"></select>
     </label>
 
+    <label class="controller-picker" title="快捷切换全部 33 个测试工况">
+      <span>工况</span>
+      <select id="presetSelect" aria-label="快捷工况" style="max-width:142px;"></select>
+    </label>
+
+    <label class="controller-picker" title="一键切换路线2终端评估模式（仅 IGO-SF 生效）">
+      <span>终端</span>
+      <select id="termModeSelect" aria-label="终端评估模式" style="max-width:108px;">
+        <option value="0" selected>0 原版</option>
+        <option value="1">1 二次型Qf</option>
+        <option value="2">2 前推+Lyap</option>
+        <option value="3">3 完整三层</option>
+      </select>
+    </label>
+
     <div class="transport">
       <select class="t-btn" id="speedSelect" title="仿真倍速" style="padding:3px 6px;">
         <option value="0.5">0.5× 慢放</option>
@@ -1019,6 +1034,8 @@
       <button class="t-btn" id="btnReset">重置</button>
       <button class="t-btn warn" id="btnKick" title="按住持续施力；单击施加短脉冲；也可直接在2D图中拖动/按住红色箭头">按住施力 (Space)</button>
       <button class="t-btn" id="btnExport">导出 CSV</button>
+      <a class="t-btn" id="btnSwitchOriginal" href="/original" title="一键切换到原版单文件 JS 试验台（同工况）" style="text-decoration:none;display:inline-flex;align-items:center;">原版JS</a>
+      <span id="perfBadge" style="font-family:var(--mono);font-size:10px;color:#86efac;padding:0 5px;white-space:nowrap;" title="实时画面帧率与规划耗时">-- FPS</span>
     </div>
     <button type="button" class="packaging-btn" id="btnPackaging">
       <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
