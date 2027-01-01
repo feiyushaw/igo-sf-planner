@@ -910,8 +910,13 @@
 
       const minY = Math.min(pts[0][1], pts[1][1], pts[2][1], pts[3][1]);
       ctx.font = '8.5px "DejaVu Sans Mono", monospace';
-      ctx.fillStyle = obs.collided ? '#b91c1c' : '#334155'; ctx.textAlign = 'center';
-      ctx.fillText(obs.collided ? 'COLLISION!' : `${obs.len.toFixed(1)}×${obs.wid.toFixed(1)}m`, ox, minY - 4);
+      const isDynO = (obs.vx && Math.abs(obs.vx) > 0.1) || (obs.dynMode && obs.dynMode !== 'static');
+      const dynTag = isDynO
+        ? `${obs.dynMode === 'cut_in' ? '切入 ' : ''}${(obs.vx || 0).toFixed(1)}m/s${obs.intentLabel ? ' · ' + obs.intentLabel : ''}`
+        : `${obs.len.toFixed(1)}×${obs.wid.toFixed(1)}m`;
+      ctx.fillStyle = obs.collided ? '#b91c1c' : (isDynO ? (obs.intentLabel === '激进' ? '#b45309' : '#0f766e') : '#334155');
+      ctx.textAlign = 'center';
+      ctx.fillText(obs.collided ? 'COLLISION!' : dynTag, ox, minY - 4);
       ctx.textAlign = 'left';
     });
 
@@ -948,6 +953,12 @@
           if (isBlocked) {
             ctx.strokeStyle = `rgba(220, 38, 38, ${(0.11 * fade).toFixed(3)})`;
             ctx.lineWidth = 0.85;
+          } else if (cand.gmmMode != null) {
+            const gmmRgb = cand.gmmMode === 0 ? '37, 99, 235' : (cand.gmmMode === 1 ? '5, 150, 105' : '217, 119, 6');
+            const alpha = cand.igoElite ? 0.36 * fade : 0.17 * fade;
+            ctx.strokeStyle = `rgba(${gmmRgb}, ${alpha.toFixed(3)})`;
+            ctx.lineWidth = cand.igoElite ? 1.35 : 0.95;
+            if (cand.igoAltMode) ctx.setLineDash([5, 3]);
           } else if (cand.igoAltMode) {
             ctx.strokeStyle = `rgba(14, 165, 233, ${(0.48 * fade).toFixed(3)})`;
             ctx.lineWidth = 1.65;
@@ -2317,7 +2328,7 @@
         if (d.key === 'psi_0') d = { ...d, step: 0.1 };
         if (d.key === 'l_0') d = { ...d, step: 0.01 };
       }
-      if (['igo_moderation', 'igo_focus', 'igo_weave_focus', 'igo_route_sequence', 'igo_guidance', 'igo_bay_use', 'igo_terminal_mode', 'igo_horizon_mode', 'igo_compute_backend', 'igo_batch_samples'].includes(d.key)) return;
+      if (['igo_moderation', 'igo_focus', 'igo_weave_focus', 'igo_route_sequence', 'igo_guidance', 'igo_bay_use', 'igo_terminal_mode', 'igo_horizon_mode', 'igo_gmm_mode', 'igo_game_mode', 'igo_compute_backend', 'igo_batch_samples'].includes(d.key)) return;
       if ((d.key === 'term_tail_sec' || d.key === 'term_beta') && (currentCtrl !== 'multi_sat_fwd' || getModeNum('igo_terminal_mode', 0, 3) < 2)) return;
       if (d.key === 'term_plan_sec' && (currentCtrl !== 'multi_sat_fwd' || getModeNum('igo_horizon_mode', 0, 1) !== 1)) return;
       if (d.key.startsWith('eval_') && currentCtrl !== 'multi_sat_fwd') return;
@@ -2382,6 +2393,18 @@
       btn.classList.toggle('active', selected);
       btn.setAttribute('aria-pressed', String(selected));
     });
+    const gmmMode = getModeNum('igo_gmm_mode', 0, 1);
+    document.querySelectorAll('#igoGmmGroup .mod-btn').forEach((btn) => {
+      const selected = Number(btn.dataset.gmmMode) === gmmMode;
+      btn.classList.toggle('active', selected);
+      btn.setAttribute('aria-pressed', String(selected));
+    });
+    const gameMode = getModeNum('igo_game_mode', 0, 1);
+    document.querySelectorAll('#igoGameGroup .mod-btn').forEach((btn) => {
+      const selected = Number(btn.dataset.gameMode) === gameMode;
+      btn.classList.toggle('active', selected);
+      btn.setAttribute('aria-pressed', String(selected));
+    });
   }
   function updateTermDiagnostics() {
     const box = document.getElementById('igoTermBox');
@@ -2417,12 +2440,19 @@
     if (ly) {
       lines.push(`前推坐标 · y1=${ly.y1.toFixed(3)} y2=${ly.y2.toFixed(3)} y3=${ly.y3.toFixed(3)} (lat=${ly.v_lat.toFixed(3)} lon=${ly.v_lon.toFixed(3)})`);
     }
+    const gmm = viewCtx.plan?.best?.channels?.gmm;
+    if (gmm && gmm.enabled) {
+      const wTxt = (gmm.weights || []).map((w) => `${Math.round(w * 100)}%`).join('/');
+      lines.push(`GMM三模态 · 锁定=${gmm.activeLabel} 权重[左/中/右]=${wTxt} · 切换=${gmm.switches}${gmm.hysteresisHeld ? ' (迟滞保持)' : ''}`);
+    }
     if (viewCtx.interactiveAgents?.length) {
-      const ag = viewCtx.interactiveAgents[0];
-      const cwTxt = ag.conflictWindow ? `[${ag.conflictWindow[0].toFixed(1)}, ${ag.conflictWindow[1].toFixed(1)}]s` : '无冲突';
-      const resTxt = ag.predResidual != null ? `${ag.predResidual.toFixed(2)}m` : '--';
-      lines.push(`路线1 · 发布他车(${ag.mode === 'cooperative' ? '双IGO协作' : ag.modalPaths.length + '模态非协作'}) 角色=${ag.role} P_yield=${Math.round((ag.yieldProb ?? 0) * 100)}%`);
-      lines.push(`交互指标 · 最小净距=${(ag.minObbGap ?? 0).toFixed(2)}m · 冲突窗=${cwTxt} · J_inter=${(ag.interactionCost ?? 0).toFixed(2)} · 预测残差=${resTxt}`);
+      const ags = viewCtx.interactiveAgents;
+      const ag0 = ags[0];
+      const cwTxt = ag0.conflictWindow ? `[${ag0.conflictWindow[0].toFixed(1)}, ${ag0.conflictWindow[1].toFixed(1)}]s` : '无冲突';
+      const resTxt = ag0.predResidual != null ? `${ag0.predResidual.toFixed(2)}m` : '--';
+      const agBrief = ags.slice(0, 3).map((a) => `#${a.agentId}:${a.intentLabel || a.role}(p=${Math.round((a.politeness ?? a.yieldProb ?? 0.5) * 100)}%,gap=${(a.minObbGap ?? 0).toFixed(1)}m)`).join(' · ');
+      lines.push(`路线1/博弈 · ${agBrief}`);
+      lines.push(`交互指标 · 冲突窗=${cwTxt} · J_inter=${(ag0.interactionCost ?? 0).toFixed(2)} · 预测残差=${resTxt}`);
     } else {
       lines.push(`路线1 · 单车模式 · 帧快照已冻结 (${(viewCtx.obstacles || []).length} 障碍 · 支持 t×τ 双轴回看)`);
     }
@@ -2616,6 +2646,22 @@
       horizonTau = 0.0;
       await postApi('/api/param', { key: 'igo_horizon_mode', val: hm, reset: true }, true);
       renderLayerGroup('methodParams', 'method');
+    });
+  });
+  document.querySelectorAll('#igoGmmGroup .mod-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const gm = clampVal(Number(btn.dataset.gmmMode), 0, 1);
+      if (gm === getModeNum('igo_gmm_mode', 0, 1)) return;
+      horizonTau = 0.0;
+      await postApi('/api/param', { key: 'igo_gmm_mode', val: gm, reset: true }, true);
+    });
+  });
+  document.querySelectorAll('#igoGameGroup .mod-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const gm = clampVal(Number(btn.dataset.gameMode), 0, 1);
+      if (gm === getModeNum('igo_game_mode', 0, 1)) return;
+      horizonTau = 0.0;
+      await postApi('/api/param', { key: 'igo_game_mode', val: gm, reset: true }, true);
     });
   });
 

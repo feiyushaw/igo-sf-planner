@@ -1285,6 +1285,16 @@
             <button type="button" class="mod-btn active" data-horizon-mode="0" title="原版按视距空间域规划 + 终端尾段">空间域+尾段</button>
             <button type="button" class="mod-btn" data-horizon-mode="1" title="固定主规划时长 T_plan(3.5s) + 尾段 T_tail(2.0s)，速度无关">定长时域+尾段</button>
           </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-top:4px;">
+            <div class="mod-seg" id="igoGmmGroup" role="group" aria-label="多模态GMM分布">
+              <button type="button" class="mod-btn active" data-gmm-mode="0" title="单峰高斯 IGO 分布">单峰</button>
+              <button type="button" class="mod-btn" data-gmm-mode="1" title="三模态混合高斯 GMM-IGO（左绕/中道/右借）防左右震荡">三模态GMM</button>
+            </div>
+            <div class="mod-seg" id="igoGameGroup" role="group" aria-label="多车耦合博弈">
+              <button type="button" class="mod-btn active" data-game-mode="0" title="动态他车开环外推预测">开环预测</button>
+              <button type="button" class="mod-btn" data-game-mode="1" title="Stackelberg 耦合反应 + 在线贝叶斯意图推断">耦合博弈</button>
+            </div>
+          </div>
           <div class="mod-stats">
             <div class="mod-stat">终端代价 / 尾段<b id="igoTermCost">--</b></div>
             <div class="mod-stat">残余 Lyap V_res<b id="igoTermLyap">--</b></div>
