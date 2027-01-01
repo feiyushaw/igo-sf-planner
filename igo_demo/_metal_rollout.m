@@ -38,12 +38,14 @@ typedef struct {
     int32_t is_straight, road_type_id, n_road_pts;
     float k_amp, road_s_min, road_ds;
 
-    int32_t n_obs, n_batch, traj_stride;
+    int32_t n_obs, n_batch, traj_stride, game_mode;
 } MetalParams;
 
 typedef struct {
     float wx, wy, bx, by, len, wid, s, l;
-    float vx, vy, target_l, pad0;
+    float vx, vy, target_l, v_des;
+    float origin_l, politeness;
+    int32_t is_cut_in, pad1;
 } MetalObs;
 
 typedef struct {
@@ -57,7 +59,7 @@ typedef struct {
     float first_limit;
     int32_t has_first;
 
-    float t_obstacle, t_edge, t_l2_clear, t_ay_int, t_rturn_int, t_v_loss_int;
+    float t_obstacle, t_edge, t_l2_clear, t_ay_int, t_rturn_int, t_v_loss_int, t_response;
     float term_cost, term_j_tail, term_v_res, term_b_brake;
     int32_t term_brake_safe;
     float term_brake_mg, term_tail_mg;
@@ -111,12 +113,14 @@ struct MetalParams {
     int is_straight, road_type_id, n_road_pts;
     float k_amp, road_s_min, road_ds;
 
-    int n_obs, n_batch, traj_stride;
+    int n_obs, n_batch, traj_stride, game_mode;
 };
 
 struct MetalObs {
     float wx, wy, bx, by, len, wid, s, l;
-    float vx, vy, target_l, pad0;
+    float vx, vy, target_l, v_des;
+    float origin_l, politeness;
+    int is_cut_in, pad1;
 };
 
 struct MetalOut {
@@ -130,7 +134,7 @@ struct MetalOut {
     float first_limit;
     int has_first;
 
-    float t_obstacle, t_edge, t_l2_clear, t_ay_int, t_rturn_int, t_v_loss_int;
+    float t_obstacle, t_edge, t_l2_clear, t_ay_int, t_rturn_int, t_v_loss_int, t_response;
     float term_cost, term_j_tail, term_v_res, term_b_brake;
     int term_brake_safe;
     float term_brake_mg, term_tail_mg;
@@ -330,6 +334,93 @@ inline void shaped_act_step_m(const thread float u[2], float prev_w, const threa
     avg_b[1] = u[1] + (b[1] - u[1]) * r_avg;
 }
 
+inline float step_coupled_obs_m(
+    thread MetalObs *loc_obs, int n_obs, const thread float x_ego[6], constant MetalParams &p,
+    device const float *rX, device const float *rY, device const float *rTh, device const float *rK,
+    float h, float elapsed
+) {
+    float ego_s = x_ego[0], ego_l = x_ego[1], ego_v = x_ego[2];
+    float soc_sum = 0.0f;
+    for (int i = 0; i < n_obs; i++) {
+        MetalObs o = loc_obs[i];
+        if (!o.is_cut_in && fabs(o.v_des) <= 1e-4f && fabs(o.vx) <= 1e-4f) continue;
+        float pol = o.politeness;
+        float a_cmd = clamp_f(1.4f * (o.v_des - o.vx), -3.5f, 2.0f);
+        if (fabs(ego_l - o.l) < 1.85f) {
+            float ds = ego_s - o.s - 4.3f;
+            if (ds > 0.0f && ds < 22.0f) {
+                float dv = o.vx - ego_v;
+                float s_star = 2.2f + (0.65f + 0.85f * pol) * o.vx + max(0.0f, o.vx * dv) / 3.5f;
+                if (ds < s_star) {
+                    float ratio = s_star / max(0.8f, ds);
+                    a_cmd = min(a_cmd, -(0.35f + 0.65f * pol) * 3.8f * min(2.2f, ratio * ratio - 1.0f));
+                }
+            }
+        }
+        a_cmd = clamp_f(a_cmd, -5.5f, 2.0f);
+        float vx_next = clamp_f(o.vx + a_cmd * h, 0.0f, max(o.v_des, 14.0f));
+        float s_next = o.s + 0.5f * (o.vx + vx_next) * h;
+        float vy = 0.0f, abort_pen = 0.0f;
+        if (o.is_cut_in) {
+            float rel_s = ego_s - o.s;
+            bool ego_claims = (rel_s > -5.0f && rel_s < 7.0f) && (ego_v > o.vx - 0.8f) && (fabs(ego_l - o.target_l) < 1.55f);
+            if (ego_claims && pol > 0.28f) {
+                vy = clamp_f(0.85f * pol * (o.origin_l - o.l), -0.95f, 0.95f);
+                abort_pen = fabs(o.target_l - o.l);
+            } else if ((o.s - ego_s) < 40.0f && (o.s - ego_s) > -6.0f && fabs(o.target_l - o.l) > 0.03f) {
+                vy = clamp_f(0.85f * (o.target_l - o.l), -1.05f, 1.05f);
+            }
+        }
+        float l_next = clamp_f(o.l + vy * h, -3.4f, 3.4f);
+        float yaw_rel = fabs(vy) > 1e-4f ? clamp_f(atan2(vy, max(2.5f, vx_next)), -0.32f, 0.32f) : 0.0f;
+        float owx, owy, oyaw;
+        road_f2w_m(s_next, l_next, yaw_rel, p, rX, rY, rTh, rK, owx, owy, oyaw);
+        o.s = s_next; o.l = l_next; o.vx = vx_next; o.vy = vy;
+        o.wx = owx; o.wy = owy; o.bx = cos(oyaw); o.by = sin(oyaw);
+        loc_obs[i] = o;
+        float brk_ex = max(0.0f, -a_cmd - 0.4f);
+        soc_sum += 0.28f * brk_ex * brk_ex + 0.35f * abort_pen * abort_pen;
+    }
+    return h * soc_sum / (1.0f + 0.20f * elapsed * elapsed);
+}
+
+inline void clearance_m_coupled(
+    const thread float x[6], constant MetalParams &p,
+    device const float *rX, device const float *rY, device const float *rTh, device const float *rK,
+    thread const MetalObs *loc_obs, int n_obs,
+    thread float &mg, thread float &mc, thread float &ml, thread float &mr, thread float &force
+) {
+    float s = x[0], l = x[1], v = x[2], e = x[4], k = x[5];
+    float rx, ry, yaw;
+    road_f2w_m(s, l, e, p, rX, rY, rTh, rK, rx, ry, yaw);
+    float c = cos(yaw), sn = sin(yaw);
+    mg = 99.0f; ml = 99.0f; mr = 99.0f; force = 0.0f;
+    for (int i = 0; i < n_obs; i++) {
+        float d = obb_gap_m(rx, ry, yaw, loc_obs[i]);
+        if (d < mg) mg = d;
+        if (d <= 2.2f) force += obs_feedback_m(loc_obs[i], l, rx, ry, c, sn, v, k, p.hard, p.obs_span, p.delay);
+    }
+    for (int corner = 0; corner < 4; corner++) {
+        float h_off = corner < 2 ? P_FRONT : -R_REAR;
+        float z_off = (corner & 1) ? H_WID : -H_WID;
+        float L_val = (p.is_straight || p.n_road_pts < 2) ? (ry + h_off * sn + z_off * c) : l;
+        if (!(p.is_straight || p.n_road_pts < 2)) {
+            float cx = rx + h_off * c - z_off * sn, cy = ry + h_off * sn + z_off * c, st = s + h_off;
+            for (int it = 0; it < 3; it++) {
+                float fx, fy, fth, ftx, fty, fnx, fny, fk;
+                road_sample_m(st, p, rX, rY, rTh, rK, fx, fy, fth, ftx, fty, fnx, fny, fk);
+                float ddx = cx - fx, ddy = cy - fy;
+                L_val = ddx * fnx + ddy * fny;
+                st += clamp_f((ddx * ftx + ddy * fty) / max(0.15f, 1.0f - L_val * fk), -2.0f, 2.0f);
+            }
+        }
+        float right = L_val - AD_ROAD_L_MIN, left = AD_ROAD_L_MAX - L_val;
+        mr = min(mr, right); ml = min(ml, left);
+        force += (h_off > 0.0f ? 1.0f : 0.35f) * (risk_m(right, p.curb_span, v, k, p.hard, p.delay) - risk_m(left, p.curb_span, v, k, p.hard, p.delay));
+    }
+    mc = min(ml, mr);
+}
+
 inline void clearance_m(
     const thread float x[6], float elapsed, constant MetalParams &p,
     device const float *rX, device const float *rY, device const float *rTh, device const float *rK,
@@ -520,7 +611,10 @@ kernel void metal_batch_rollout(
 
     float mg = 99.0f, mc = 99.0f, peak = 0.0f, tv = 0.0f;
     float lat_travel = 0.0f, hard_loss = 0.0f;
-    float t_obs = 0.0f, t_edge = 0.0f, l2_clear = 0.0f, ay_int = 0.0f, rturn_int = 0.0f, v_loss_int = 0.0f;
+    float t_obs = 0.0f, t_edge = 0.0f, l2_clear = 0.0f, ay_int = 0.0f, rturn_int = 0.0f, v_loss_int = 0.0f, t_resp = 0.0f;
+    bool coupled_on = (p.game_mode == 1 && p.n_obs > 0 && p.n_obs <= 16);
+    MetalObs loc_obs[16];
+    if (coupled_on) { for (int oi = 0; oi < p.n_obs; oi++) loc_obs[oi] = obs[oi]; }
     int reason = 0, has_fail = 0, has_first = 0;
     float first_limit = 0.0f;
 
@@ -543,7 +637,8 @@ kernel void metal_batch_rollout(
     for (int i = 0; i < 320; i++) {
         float s = x[0], l = x[1], v = x[2], e = x[4], k = x[5];
         float g_mg, g_mc, g_ml, g_mr, g_force;
-        clearance_m(x, elapsed, p, rX, rY, rTh, rK, obs, g_mg, g_mc, g_ml, g_mr, g_force);
+        if (coupled_on) clearance_m_coupled(x, p, rX, rY, rTh, rK, loc_obs, p.n_obs, g_mg, g_mc, g_ml, g_mr, g_force);
+        else clearance_m(x, elapsed, p, rX, rY, rTh, rK, obs, g_mg, g_mc, g_ml, g_mr, g_force);
 
         if (g_mg < mg) { mg = g_mg; o.mg_s = s; o.mg_t = elapsed; o.mg_l = l; o.mg_v = v; }
         if (g_mc < mc) { mc = g_mc; o.mc_s = s; o.mc_t = elapsed; o.mc_l = l; o.mc_v = v; o.mc_side = (g_mr <= g_ml ? 1 : -1); }
@@ -615,6 +710,7 @@ kernel void metal_batch_rollout(
             eval_policy_m(s + v * (c_arr[2] + p.tau + p.delay), p.k0, p.M, l_arr, v_knot, p.rg_s0, p.rg_gds, p.rg_n, rg_vcap, tmpV, lim_pol);
         }
 
+        if (coupled_on) t_resp += step_coupled_obs_m(loc_obs, p.n_obs, x, p, rX, rY, rTh, rK, h, elapsed);
         float u[2], lf_next, lim_val;
         forward_m(x, b, w, lf, h, pre_rem, p.end_s, g_force, p, c_arr, evL, evP_L, evM_L, lim_pol, u, lf_next, lim_val);
         if (!has_first) { has_first = 1; first_limit = lim_val; }
@@ -775,7 +871,7 @@ kernel void metal_batch_rollout(
     for (int j = 0; j < 6; j++) o.x_end[j] = x[j];
     o.first_limit = first_limit; o.has_first = has_first;
     o.t_obstacle = t_obs; o.t_edge = t_edge; o.t_l2_clear = l2_clear;
-    o.t_ay_int = ay_int; o.t_rturn_int = rturn_int; o.t_v_loss_int = v_loss_int;
+    o.t_ay_int = ay_int; o.t_rturn_int = rturn_int; o.t_v_loss_int = v_loss_int; o.t_response = t_resp;
     o.term_cost = term_cost; o.term_j_tail = j_tail; o.term_v_res = v_res; o.term_b_brake = b_brake;
     o.term_brake_safe = brake_safe; o.term_brake_mg = brake_mg; o.term_tail_mg = tail_mg;
     o.lyap_y1 = ly1; o.lyap_y2 = ly2; o.lyap_y3 = ly3; o.lyap_vlat = lvlat; o.lyap_vlon = lvlon;

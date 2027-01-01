@@ -3,6 +3,7 @@
 import math
 from typing import Any, Dict, List, Optional, Sequence
 
+from .coupled_game import MultiAgentIntentTracker, get_igo_game_mode, step_coupled_follower
 from .geometry import exact_obb_sat_gap_world, prep_world_obs, state_box
 from .ilqr_spatial import eval_emergency_stop_profile, eval_ilqr_ctrl, solve_spatial_dual_loop
 from .interactive_pub import build_plan_snapshot, publish_interactive_agents
@@ -98,6 +99,8 @@ class WorkbenchEngine:
         self._cached_plan_ui: Optional[Dict[str, Any]] = None
         self._snap_seq: int = 0
         self._last_snap_sig: Any = None
+        self.intent_tracker = MultiAgentIntentTracker()
+        self._intent_summaries: List[Dict[str, Any]] = []
 
         self.ad_multi_sat = MultiSatSolver(
             get_runtime=lambda: self.rt,
@@ -185,6 +188,7 @@ class WorkbenchEngine:
         vx: float = 0.0,
         target_l: Optional[float] = None,
         dyn_mode: str = "static",
+        true_politeness: float = 0.45,
     ) -> Dict[str, Any]:
         o = {
             "id": self.ad_obs_state["nextId"],
@@ -193,8 +197,13 @@ class WorkbenchEngine:
             "len": float(length), "wid": float(wid), "kind": kind,
             "vx": float(vx), "vy": 0.0,
             "vDes": float(vx),
+            "originL": float(l),
             "targetL": float(l if target_l is None else target_l),
             "dynMode": str(dyn_mode),
+            "truePoliteness": float(clamp(true_politeness, 0.0, 1.0)),
+            "politeness": 0.45,
+            "intentProbs": [0.34, 0.33, 0.33],
+            "intentLabel": "中性",
             "passed": False, "collided": False,
         }
         self.ad_obs_state["nextId"] += 1
@@ -319,6 +328,8 @@ class WorkbenchEngine:
         st["demoCar"] = None
         self.ad_planner = self._new_planner_memo(is_ego=True)
         self.ad_multi_sat.reset()
+        self.intent_tracker.reset()
+        self._intent_summaries = []
 
         p = self.params
         if is_pair_mode(st["mode"]):
@@ -405,6 +416,15 @@ class WorkbenchEngine:
             self.add_obstacle(22.0, 0.0, 0.0, 4.6, 2.00, "car")
             self.add_obstacle(50.0, 0.0, 0.0, 4.8, 2.05, "truck")
             self.add_obstacle(78.0, 0.0, 0.0, 4.6, 2.00, "car")
+        elif mode == "game_multi_cutin":
+            if not preserve_auto:
+                st["autoSpawn"] = False
+            # Car 1: polite cut-in (truePoliteness=0.85 -> yields/aborts if Ego claims gap)
+            self.add_obstacle(20.0, 2.45, 0.0, 4.5, 1.90, "car", vx=6.5, target_l=0.0, dyn_mode="cut_in", true_politeness=0.85)
+            # Car 2: assertive cut-in (truePoliteness=0.05 -> presses cut-in, Ego must infer & yield/evade)
+            self.add_obstacle(46.0, 2.45, 0.0, 4.6, 1.92, "car", vx=6.2, target_l=0.0, dyn_mode="cut_in", true_politeness=0.05)
+            # Car 3: neutral cruise car ahead
+            self.add_obstacle(74.0, 0.0, 0.0, 4.7, 1.95, "car", vx=7.8, target_l=0.0, dyn_mode="cruise", true_politeness=0.45)
         elif mode == "sudden":
             if not preserve_auto:
                 st["autoSpawn"] = True
@@ -435,6 +455,10 @@ class WorkbenchEngine:
 
     def _plan_vehicle(self, car: Dict[str, Any], memo: Dict[str, Any], solver: MultiSatSolver) -> None:
         self.ad_road.ensure(self.ad_obs_state["roadType"], float(self.params.get("road_kappa", 0.0)), car["obs"][0])
+        if solver.is_ego_solver:
+            self._intent_summaries = self.intent_tracker.update_and_annotate(
+                self.ad_obs_state["list"], car["obs"], self.rt["t"]
+            )
         if solver.is_ego_solver and self._published_agents:
             max_res = 0.0
             first_cw = None
@@ -633,6 +657,9 @@ class WorkbenchEngine:
         obs_list = self.ad_obs_state["list"]
         if not obs_list:
             return
+        l_ego = float(self.rt["s"][1])
+        v_ego = float(self.rt["s"][2])
+        coupled_sim = get_igo_game_mode(self.params) == 1 or self.ad_obs_state["mode"] == "game_multi_cutin"
         for idx, o in enumerate(obs_list):
             dyn_mode = str(o.get("dynMode", "static"))
             v_des = float(o.get("vDes", o.get("vx", 0.0)))
@@ -641,7 +668,26 @@ class WorkbenchEngine:
             vx = float(o.get("vx", v_des))
             s_o = float(o["s"])
             l_o = float(o["l"])
-            # Simple IDM-like longitudinal safety spacing behind obstacles ahead in same lane
+            if coupled_sim:
+                true_pol = float(o.get("truePoliteness", 0.45))
+                s_next, l_next, vx_next, vy, _, _ = step_coupled_follower(
+                    s_o, l_o, vx, v_des,
+                    float(o.get("originL", l_o)), float(o.get("targetL", l_o)),
+                    dyn_mode == "cut_in", true_pol, s_ego, l_ego, v_ego, dt,
+                )
+                # Keep obstacle-to-obstacle safety spacing as well
+                for j, o2 in enumerate(obs_list):
+                    if j == idx:
+                        continue
+                    if abs(float(o2["l"]) - l_o) < 1.65:
+                        ds = float(o2["s"]) - s_o - 0.5 * (float(o["len"]) + float(o2["len"]))
+                        if 0.0 < ds < 16.0 and vx_next > float(o2.get("vx", 0.0)):
+                            vx_next = max(0.0, vx_next - 4.0 * dt)
+                            s_next = s_o + vx_next * dt
+                o["s"], o["l"], o["vx"], o["vy"] = s_next, l_next, vx_next, vy
+                o["yawDeg"] = clamp(math.degrees(math.atan2(vy, max(2.5, vx_next))), -16.0, 16.0) if abs(vy) > 1e-3 else 0.0
+                continue
+            # Standard open-loop dynamic motion with IDM spacing between obstacles
             a_cmd = 1.6 * (v_des - vx)
             for j, o2 in enumerate(obs_list):
                 if j == idx:
@@ -1250,7 +1296,13 @@ class WorkbenchEngine:
                         "yawDeg": round(o["yawDeg"], 2), "len": round(o["len"], 2),
                         "wid": round(o["wid"], 2), "kind": o["kind"], "collided": o["collided"],
                         **(
-                            {"vx": round(float(o.get("vx", 0.0)), 2), "dynMode": str(o.get("dynMode", "static"))}
+                            {
+                                "vx": round(float(o.get("vx", 0.0)), 2),
+                                "dynMode": str(o.get("dynMode", "static")),
+                                "politeness": round(float(o.get("politeness", 0.45)), 3),
+                                "intentLabel": str(o.get("intentLabel", "中性")),
+                                "intentProbs": o.get("intentProbs"),
+                            }
                             if (abs(float(o.get("vx", 0.0))) > 1e-3 or str(o.get("dynMode", "static")) != "static")
                             else {}
                         ),

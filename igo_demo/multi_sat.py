@@ -4,6 +4,7 @@ import math
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .coupled_game import get_igo_game_mode, step_coupled_follower
 from .evaluation import EvaluationTracker
 from .fast_accel import can_use_native_rollout, run_native_batch_rollout, run_native_rollout
 from .gmm_igo import GMMState, GMM_K, classify_homotopy_mode, get_igo_gmm_mode
@@ -381,10 +382,11 @@ class MultiSatSolver:
         obs_is_peer = False
         c, sn = math.cos(yaw), math.sin(yaw)
         m = env["m"]
+        coupled_live = bool(env.get("_coupledObsLive"))
         for o in env["obs"]:
             ovx = float(o.get("vx", 0.0))
             ovy = float(o.get("vy", 0.0))
-            if elapsed > 1e-6 and (abs(ovx) > 1e-4 or abs(ovy) > 1e-4):
+            if (not coupled_live) and elapsed > 1e-6 and (abs(ovx) > 1e-4 or abs(ovy) > 1e-4):
                 st_o = float(o["s"]) + ovx * elapsed
                 lt_o = float(o["l"])
                 tl_o = float(o.get("targetL", lt_o))
@@ -711,10 +713,19 @@ class MultiSatSolver:
         rt_type = self.get_road_type()
         max_it = 320 if fast_mode else 1200
         bank = response_bank(peer) if (peer and peer.get("weights")) else None
+        coupled_on = bool((not brake) and get_igo_game_mode(p) == 1 and env["obs"])
+        if coupled_on:
+            loc_obs = [dict(o) for o in env["obs"]]
+            roll_env = {**env, "obs": loc_obs, "_coupledObsLive": True}
+            roll_road = self.turn_road if p.get("turnAt") else self.ad_road
+        else:
+            loc_obs = []
+            roll_env = env
+            roll_road = None
 
         for i in range(max_it):
             s, l, v, a, e, k = x
-            geo = self.clearance(x, env, fast_mode, elapsed, bank)
+            geo = self.clearance(x, roll_env, fast_mode, elapsed, bank)
             if geo["mg"] < mg:
                 mg = geo["mg"]
                 min_gap_ev = {"val": mg, "s": s, "t": elapsed, "l": l, "v": v, "obsL": geo["obsL"], "obsS": geo["obsS"]}
@@ -833,7 +844,28 @@ class MultiSatSolver:
 
             if bank is not None:
                 step_responses(bank, peer, x, elapsed + h + float(p.get("act_delay_ms", 0.0)) * 0.001)
-            law = self.forward(x, b, w, lf, h, env, geo, pre_rem, elapsed)
+            if coupled_on:
+                soc_sum = 0.0
+                for lo in loc_obs:
+                    v_des_o = float(lo.get("vDes", lo.get("vx", 0.0)))
+                    is_ci = str(lo.get("dynMode", "static")) == "cut_in"
+                    if (not is_ci) and abs(v_des_o) <= 1e-4 and abs(float(lo.get("vx", 0.0))) <= 1e-4:
+                        continue
+                    sn_o, ln_o, vxn_o, vyn_o, _, sr_o = step_coupled_follower(
+                        float(lo["s"]), float(lo["l"]), float(lo.get("vx", 0.0)), v_des_o,
+                        float(lo.get("originL", lo["l"])), float(lo.get("targetL", lo["l"])),
+                        is_ci, float(lo.get("politeness", 0.45)), s, l, v, h,
+                    )
+                    yaw_rel = clamp(math.atan2(vyn_o, max(2.5, vxn_o)), -0.32, 0.32) if abs(vyn_o) > 1e-4 else 0.0
+                    owx, owy, oyaw, _, _ = roll_road.frenet_to_world(sn_o, ln_o, yaw_rel)
+                    lo["s"], lo["l"], lo["vx"], lo["vy"] = sn_o, ln_o, vxn_o, vyn_o
+                    lo["wx"], lo["wy"], lo["bx"], lo["by"] = owx, owy, math.cos(oyaw), math.sin(oyaw)
+                    soc_sum += sr_o
+                soc_dt = h * soc_sum / (1.0 + 0.20 * elapsed * elapsed)
+                terms["response"] += soc_dt
+                if elapsed < 5.0:
+                    interaction_loss += soc_dt
+            law = self.forward(x, b, w, lf, h, roll_env, geo, pre_rem, elapsed)
             if env.get("predictNoise") and not brake and (law["forecast"] or geo["noiseGap"] < m["hard"] + 0.28):
                 f_p = law["forecast"]
                 gd = max(0.0, m["hard"] + 0.28 - geo["noiseGap"])

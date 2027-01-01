@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .coupled_game import get_igo_game_mode, step_coupled_follower
 from .geometry import exact_obb_sat_gap_world, vehicle_box
 from .pair import RESPONSE_MODES, peer_at, response_bank, step_responses
 from .prng import clamp
@@ -578,8 +579,9 @@ def _publish_dynamic_obstacles(
     ego_road: Any,
     prev_published: Optional[Sequence[Any]] = None,
     dt_since_prev: float = 0.0,
+    coupled_game: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Publish moving obstacle vehicles (vx != 0 or dynMode != 'static') as interactive agents."""
+    """Publish moving obstacle vehicles (open-loop or Stackelberg coupled closed-loop reaction)."""
     if not obs_list or not ego_X or not ego_t_grid:
         return []
     prev_by_id: Dict[int, Any] = {}
@@ -601,24 +603,46 @@ def _publish_dynamic_obstacles(
         if s0 < ego_s0 - 15.0 or s0 > ego_s0 + 110.0:
             continue
         l0 = float(o["l"])
+        v_des = float(o.get("vDes", vx))
+        origin_l = float(o.get("originL", l0))
         target_l = float(o.get("targetL", l0))
+        politeness = float(o.get("politeness", 0.45))
+        intent_label = str(o.get("intentLabel", "中性"))
+        intent_probs = o.get("intentProbs")
         aid = 100 + int(o.get("id", 0))
         expected_states: List[List[float]] = []
         free_flow_states: List[List[float]] = []
         min_obb_gap = float("inf")
         conflict_taus: List[float] = []
+        soc_cost = 0.0
 
-        for tau in t_grid:
-            st_o = s0 + vx * tau
-            lt_o = l0
-            if abs(vy) > 1e-4:
-                dl_max = abs(vy) * tau
-                lt_o = l0 + clamp(target_l - l0, -dl_max, dl_max)
-            yaw_rel = clamp(math.atan2(vy, max(2.5, vx)), -0.32, 0.32) if (abs(vy) > 1e-4 and abs(target_l - lt_o) > 0.05) else math.radians(float(o.get("yawDeg", 0.0)))
-            expected_states.append([st_o, lt_o, vx, 0.0, yaw_rel])
-            free_flow_states.append([s0 + vx * tau, l0, vx, 0.0, 0.0])
-
+        sc, lc, vxc, vyc = s0, l0, vx, vy
+        prev_tau = 0.0
+        for idx_t, tau in enumerate(t_grid):
+            dt_step = max(0.0, tau - prev_tau)
             ego_st = interpolate_traj_at_tau(ego_X, ego_t_grid, tau)
+            if coupled_game and idx_t > 0 and dt_step > 1e-6 and ego_st is not None:
+                sc, lc, vxc, vyc, _, sr = step_coupled_follower(
+                    sc, lc, vxc, v_des, origin_l, target_l,
+                    dyn_mode == "cut_in", politeness,
+                    float(ego_st[0]), float(ego_st[1]), float(ego_st[2]), dt_step,
+                )
+                soc_cost += dt_step * sr / (1.0 + 0.2 * tau * tau)
+                st_o, lt_o, v_o = sc, lc, vxc
+                yaw_rel = clamp(math.atan2(vyc, max(2.5, vxc)), -0.32, 0.32) if abs(vyc) > 1e-4 else 0.0
+            else:
+                st_o = s0 + vx * tau
+                lt_o = l0
+                if abs(vy) > 1e-4:
+                    dl_max = abs(vy) * tau
+                    lt_o = l0 + clamp(target_l - l0, -dl_max, dl_max)
+                v_o = vx
+                yaw_rel = clamp(math.atan2(vy, max(2.5, vx)), -0.32, 0.32) if (abs(vy) > 1e-4 and abs(target_l - lt_o) > 0.05) else math.radians(float(o.get("yawDeg", 0.0)))
+            prev_tau = tau
+
+            expected_states.append([st_o, lt_o, v_o, 0.0, yaw_rel])
+            free_flow_states.append([s0 + v_des * tau, l0, v_des, 0.0, 0.0])
+
             if ego_st is not None:
                 ex, ey, eyaw = _ego_world_pose(ego_st, ego_road)
                 if ego_road is not None and hasattr(ego_road, "frenet_to_world"):
@@ -640,25 +664,30 @@ def _publish_dynamic_obstacles(
         conflict_window = (conflict_taus[0], conflict_taus[-1]) if conflict_taus else None
         prev_item = prev_by_id.get(aid)
         pred_res = _compute_pred_residual(s0, l0, [prev_item], dt_since_prev) if prev_item is not None else None
-        role_str = "assert" if dyn_mode == "cut_in" else "yield"
+        role_str = "yield" if politeness >= 0.55 else ("assert" if (dyn_mode == "cut_in" and politeness <= 0.30) else "neutral")
         out = AgentTrajectoryOut(
             agent_id=aid,
             role=role_str,
-            yield_prob=0.15 if dyn_mode == "cut_in" else 0.70,
+            yield_prob=politeness,
             t_grid=t_grid,
             expected_states=expected_states,
-            mode_weights=[1.0],
+            mode_weights=list(intent_probs) if intent_probs else [1.0],
             modal_paths=[expected_states],
             min_obb_gap=min_obb_gap if math.isfinite(min_obb_gap) else 99.0,
             conflict_window=conflict_window,
-            interaction_cost=0.0,
-            mode_labels=[f"Dynamic {dyn_mode} (v={vx:.1f}m/s)"],
+            interaction_cost=soc_cost,
+            mode_labels=[f"{'Coupled' if coupled_game else 'Dynamic'} {dyn_mode} ({intent_label}, p={politeness:.2f})"],
             free_flow_states=free_flow_states,
             pred_residual=pred_res,
-            mode=f"dynamic_{dyn_mode}",
+            mode=f"{'coupled' if coupled_game else 'dynamic'}_{dyn_mode}",
             current_state=[s0, l0, vx, 0.0, math.radians(float(o.get("yawDeg", 0.0)))],
         )
-        out_list.append(out.to_dict())
+        d_out = out.to_dict()
+        d_out["politeness"] = round(politeness, 3)
+        d_out["intentLabel"] = intent_label
+        if intent_probs:
+            d_out["intentProbs"] = [round(float(x), 3) for x in intent_probs]
+        out_list.append(d_out)
     return out_list
 
 
@@ -725,6 +754,7 @@ def publish_interactive_agents(
                 ego_road=ego_road,
                 prev_published=prev_published,
                 dt_since_prev=dt_since_prev,
+                coupled_game=get_igo_game_mode(params) == 1,
             )
         )
     return agents

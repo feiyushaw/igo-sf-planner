@@ -205,6 +205,8 @@ static inline void road_f2w_c(const RoadC *rd, double s, double l, double e, dou
 typedef struct {
     double wx, wy, bx, by, len, wid, s, l;
     double vx, vy, target_l;
+    double v_des, origin_l, politeness;
+    int is_cut_in;
 } ObsC;
 
 static inline double obb_gap_c(double rx, double ry, double yaw, const ObsC *o) {
@@ -558,11 +560,64 @@ typedef struct {
     double mode_loss;
 } GeoC;
 
+static double step_coupled_obs_c(
+    ObsC *obs, int n_obs, const double x_ego[6], const RoadC *rd, double h, double elapsed
+) {
+    double ego_s = x_ego[0], ego_l = x_ego[1], ego_v = x_ego[2];
+    double soc_sum = 0.0;
+    for (int i = 0; i < n_obs; i++) {
+        ObsC *o = &obs[i];
+        if (!o->is_cut_in && fabs(o->v_des) <= 1e-4 && fabs(o->vx) <= 1e-4) continue;
+        double pol = o->politeness;
+        double a_cmd = clamp_d(1.4 * (o->v_des - o->vx), -3.5, 2.0);
+        if (fabs(ego_l - o->l) < 1.85) {
+            double ds = ego_s - o->s - 4.3;
+            if (ds > 0.0 && ds < 22.0) {
+                double dv = o->vx - ego_v;
+                double s_star = 2.2 + (0.65 + 0.85 * pol) * o->vx + (dv > 0.0 ? o->vx * dv : 0.0) / 3.5;
+                if (ds < s_star) {
+                    double ratio = s_star / (ds > 0.8 ? ds : 0.8);
+                    double r2 = ratio * ratio - 1.0; if (r2 > 2.2) r2 = 2.2;
+                    double idm_b = -(0.35 + 0.65 * pol) * 3.8 * r2;
+                    if (idm_b < a_cmd) a_cmd = idm_b;
+                }
+            }
+        }
+        a_cmd = clamp_d(a_cmd, -5.5, 2.0);
+        double vmax = o->v_des > 14.0 ? o->v_des : 14.0;
+        double vx_next = clamp_d(o->vx + a_cmd * h, 0.0, vmax);
+        double s_next = o->s + 0.5 * (o->vx + vx_next) * h;
+
+        double vy = 0.0, abort_pen = 0.0;
+        if (o->is_cut_in) {
+            double rel_s = ego_s - o->s;
+            int ego_claims = (rel_s > -5.0 && rel_s < 7.0) && (ego_v > o->vx - 0.8) && (fabs(ego_l - o->target_l) < 1.55);
+            if (ego_claims && pol > 0.28) {
+                vy = clamp_d(0.85 * pol * (o->origin_l - o->l), -0.95, 0.95);
+                abort_pen = fabs(o->target_l - o->l);
+            } else if ((o->s - ego_s) < 40.0 && (o->s - ego_s) > -6.0) {
+                double dl_go = o->target_l - o->l;
+                if (fabs(dl_go) > 0.03) vy = clamp_d(0.85 * dl_go, -1.05, 1.05);
+            }
+        }
+        double l_next = clamp_d(o->l + vy * h, -3.4, 3.4);
+        double yaw_rel = (fabs(vy) > 1e-4) ? clamp_d(atan2(vy, vx_next > 2.5 ? vx_next : 2.5), -0.32, 0.32) : 0.0;
+        double owx, owy, oyaw;
+        road_f2w_c(rd, s_next, l_next, yaw_rel, &owx, &owy, &oyaw);
+        o->s = s_next; o->l = l_next; o->vx = vx_next; o->vy = vy;
+        o->wx = owx; o->wy = owy; o->bx = cos(oyaw); o->by = sin(oyaw);
+
+        double brk_ex = -a_cmd - 0.4; if (brk_ex < 0.0) brk_ex = 0.0;
+        soc_sum += (0.28 * brk_ex * brk_ex + 0.35 * abort_pen * abort_pen);
+    }
+    return h * soc_sum / (1.0 + 0.20 * elapsed * elapsed);
+}
+
 static void clearance_c(
     const double x[6], const RoadC *rd, const ObsC *obs, int n_obs,
     double hard, double obs_span, double curb_span, double delay,
     double act_delay, const PeerC *peer, RespStateC bank[6], double elapsed, double k_veh,
-    int fast_mode,
+    int fast_mode, int coupled_obs_live,
     GeoC *geo
 ) {
     double s = x[0], l = x[1], v = x[2], e = x[4], k = x[5];
@@ -575,7 +630,7 @@ static void clearance_c(
 
     for (int i = 0; i < n_obs; i++) {
         ObsC oi = obs[i];
-        if (elapsed > 1e-6 && (fabs(oi.vx) > 1e-4 || fabs(oi.vy) > 1e-4)) {
+        if (!coupled_obs_live && elapsed > 1e-6 && (fabs(oi.vx) > 1e-4 || fabs(oi.vy) > 1e-4)) {
             double st_o = oi.s + oi.vx * elapsed;
             double lt_o = oi.l;
             if (fabs(oi.vy) > 1e-4) {
@@ -619,7 +674,7 @@ static void clearance_c(
                 g = far;
             } else {
                 double cb = cos(b->e), sb = sin(b->e);
-                ObsC vb = { b->s + COM_OFF * cb, b->l + COM_OFF * sb, cb, sb, VEH_LEN, VEH_WID, b->s, b->l, 0.0, 0.0, b->l };
+                ObsC vb = { b->s + COM_OFF * cb, b->l + COM_OFF * sb, cb, sb, VEH_LEN, VEH_WID, b->s, b->l, 0.0, 0.0, b->l, 0.0, b->l, 0.45, 0 };
                 g = obb_gap_c(rx, ry, yaw, &vb);
             }
             double d = 1.15 - g; if (d < 0.0) d = 0.0;
@@ -640,7 +695,7 @@ static void clearance_c(
         double move = peer->move;
         if (move < 1.0 && j_gap < 2.2) {
             double cp = cos(peer->y[4]), sp = sin(peer->y[4]);
-            ObsC op = { ps + COM_OFF * cp, pl + COM_OFF * sp, cp, sp, VEH_LEN, VEH_WID, ps, pl, 0.0, 0.0, pl };
+            ObsC op = { ps + COM_OFF * cp, pl + COM_OFF * sp, cp, sp, VEH_LEN, VEH_WID, ps, pl, 0.0, 0.0, pl, 0.0, pl, 0.45, 0 };
             force += (1.0 - move) * smooth_range_d(2.2 - j_gap, 0.0, 0.4) * obs_feedback_c(&op, l, rx, ry, c, sn, v, k, hard, obs_span, delay);
         }
         double burden = peer->first ? 0.025 : (0.60 - 0.20 * peer->own);
@@ -715,6 +770,7 @@ typedef struct {
     int fast_mode; /* 1=fast RK2, 0=exact RK4 */
     int horizon_mode; /* 0=spatial_plus_tail, 1=fixed_time_plus_tail */
     double fixed_t_plan;
+    int game_mode; /* 0=open-loop dynamic, 1=multi-agent coupled Stackelberg */
 } RolloutParamsC;
 
 static void forward_c(
@@ -1067,7 +1123,7 @@ static void eval_terminal_c(
                     out->n_brake++;
                 }
                 GeoC gb;
-                clearance_c(xb, rd, obs, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank_b, elapsed_n + t_loc, rp->k_veh, fast_m, &gb);
+                clearance_c(xb, rd, obs, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank_b, elapsed_n + t_loc, rp->k_veh, fast_m, 0, &gb);
                 if (gb.mg < brake_mg) brake_mg = gb.mg;
                 if (gb.mc < b_mc) b_mc = gb.mc;
                 double ay = xb[2] * xb[2] * fabs(xb[5]);
@@ -1186,7 +1242,7 @@ static void eval_terminal_c(
         double t_cur = elapsed_n + tau_loc;
         double disc = exp(-beta * tau_loc);
         GeoC gt;
-        clearance_c(xt, rd, obs, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank_t, t_cur, rp->k_veh, fast_m, &gt);
+        clearance_c(xt, rd, obs, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank_t, t_cur, rp->k_veh, fast_m, 0, &gt);
         if (gt.mg < tail_mg) tail_mg = gt.mg;
         if (!fast_m && out_tail_X && out_tail_t && out->n_tail < max_tail) {
             for (int j = 0; j < 6; j++) out_tail_X[out->n_tail * 6 + j] = xt[j];
@@ -1277,6 +1333,13 @@ void rollout_c(
     RespStateC bank[6];
     if (peer->peer_mode == 2) init_resp_bank_c(peer, bank);
 
+    int coupled_on = (rp->game_mode == 1 && n_obs > 0 && n_obs <= 32);
+    ObsC loc_obs[32];
+    if (coupled_on) {
+        for (int oi = 0; oi < n_obs; oi++) loc_obs[oi] = obs[oi];
+    }
+    const ObsC *obs_use = coupled_on ? loc_obs : obs;
+
     out->has_fail = 0;
     out->mg_s = x[0]; out->mg_t = 0.0; out->mg_l = x[1]; out->mg_v = x[2]; out->mg_has_obs = 0;
     out->mc_s = x[0]; out->mc_t = 0.0; out->mc_l = x[1]; out->mc_v = x[2]; out->mc_side = 0;
@@ -1286,7 +1349,7 @@ void rollout_c(
     for (int i = 0; i < max_it; i++) {
         double s = x[0], l = x[1], v = x[2], a = x[3], e = x[4], k = x[5];
         GeoC geo;
-        clearance_c(x, rd, obs, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank, elapsed, rp->k_veh, fast_m, &geo);
+        clearance_c(x, rd, obs_use, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank, elapsed, rp->k_veh, fast_m, coupled_on, &geo);
         if (geo.mg < mg) {
             mg = geo.mg;
             out->mg_s = s; out->mg_t = elapsed; out->mg_l = l; out->mg_v = v;
@@ -1418,6 +1481,11 @@ void rollout_c(
         v_loss_int += h * (v_def * v_def) / vd2;
 
         if (peer->peer_mode == 2) step_resp_bank_c(bank, peer, x, elapsed + h + rp->act_delay, rp->k_veh);
+        if (coupled_on) {
+            double soc = step_coupled_obs_c(loc_obs, n_obs, x, rd, h, elapsed);
+            t_resp += soc;
+            if (elapsed < 5.0) interaction_loss += soc;
+        }
 
         double u[2], lf_next, lim_val;
         forward_c(x, b, w, lf, h, rp, pol, rd, peer, &geo, pre_rem, elapsed, u, &lf_next, &lim_val);

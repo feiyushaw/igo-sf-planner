@@ -48,6 +48,8 @@ class ObsC(ctypes.Structure):
         ("len", ctypes.c_double), ("wid", ctypes.c_double),
         ("s", ctypes.c_double), ("l", ctypes.c_double),
         ("vx", ctypes.c_double), ("vy", ctypes.c_double), ("target_l", ctypes.c_double),
+        ("v_des", ctypes.c_double), ("origin_l", ctypes.c_double), ("politeness", ctypes.c_double),
+        ("is_cut_in", ctypes.c_int),
     ]
 
 
@@ -117,6 +119,7 @@ class RolloutParamsC(ctypes.Structure):
         ("fast_mode", ctypes.c_int),
         ("horizon_mode", ctypes.c_int),
         ("fixed_t_plan", ctypes.c_double),
+        ("game_mode", ctypes.c_int),
     ]
 
 
@@ -358,6 +361,7 @@ def _pack_common_c(
         fast_mode=1 if fast_mode else 0,
         horizon_mode=horizon_mode,
         fixed_t_plan=fixed_t_plan,
+        game_mode=1 if int(round(float(p.get("igo_game_mode", 0)))) >= 1 else 0,
     )
 
     rt_type = solver.get_road_type()
@@ -378,6 +382,10 @@ def _pack_common_c(
         obs_arr[idx].vx = float(o.get("vx", 0.0))
         obs_arr[idx].vy = float(o.get("vy", 0.0))
         obs_arr[idx].target_l = float(o.get("targetL", o["l"]))
+        obs_arr[idx].v_des = float(o.get("vDes", o.get("vx", 0.0)))
+        obs_arr[idx].origin_l = float(o.get("originL", o["l"]))
+        obs_arr[idx].politeness = float(o.get("politeness", 0.45))
+        obs_arr[idx].is_cut_in = 1 if str(o.get("dynMode", "static")) == "cut_in" else 0
 
     pc = PeerC()
     peer_bufs: List[Any] = []

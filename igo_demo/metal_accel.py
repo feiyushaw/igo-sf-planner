@@ -46,7 +46,7 @@ class MetalParams(ctypes.Structure):
         ("rg_s0", ctypes.c_float), ("rg_gds", ctypes.c_float), ("rg_n", ctypes.c_int32),
         ("is_straight", ctypes.c_int32), ("road_type_id", ctypes.c_int32), ("n_road_pts", ctypes.c_int32),
         ("k_amp", ctypes.c_float), ("road_s_min", ctypes.c_float), ("road_ds", ctypes.c_float),
-        ("n_obs", ctypes.c_int32), ("n_batch", ctypes.c_int32), ("traj_stride", ctypes.c_int32),
+        ("n_obs", ctypes.c_int32), ("n_batch", ctypes.c_int32), ("traj_stride", ctypes.c_int32), ("game_mode", ctypes.c_int32),
     ]
 
 
@@ -57,7 +57,9 @@ class MetalObs(ctypes.Structure):
         ("len", ctypes.c_float), ("wid", ctypes.c_float),
         ("s", ctypes.c_float), ("l", ctypes.c_float),
         ("vx", ctypes.c_float), ("vy", ctypes.c_float),
-        ("target_l", ctypes.c_float), ("pad0", ctypes.c_float),
+        ("target_l", ctypes.c_float), ("v_des", ctypes.c_float),
+        ("origin_l", ctypes.c_float), ("politeness", ctypes.c_float),
+        ("is_cut_in", ctypes.c_int32), ("pad1", ctypes.c_int32),
     ]
 
 
@@ -72,7 +74,7 @@ class MetalOut(ctypes.Structure):
         ("first_limit", ctypes.c_float), ("has_first", ctypes.c_int32),
         ("t_obstacle", ctypes.c_float), ("t_edge", ctypes.c_float),
         ("t_l2_clear", ctypes.c_float), ("t_ay_int", ctypes.c_float),
-        ("t_rturn_int", ctypes.c_float), ("t_v_loss_int", ctypes.c_float),
+        ("t_rturn_int", ctypes.c_float), ("t_v_loss_int", ctypes.c_float), ("t_response", ctypes.c_float),
         ("term_cost", ctypes.c_float), ("term_j_tail", ctypes.c_float),
         ("term_v_res", ctypes.c_float), ("term_b_brake", ctypes.c_float),
         ("term_brake_safe", ctypes.c_int32),
@@ -264,6 +266,7 @@ def run_metal_batch_rollout(
     mp.n_obs = len(obs_list)
     mp.n_batch = n_batch
     mp.traj_stride = _TRAJ_STRIDE
+    mp.game_mode = 1 if int(round(float(p.get("igo_game_mode", 0)))) >= 1 else 0
 
     obs_arr = (MetalObs * max(1, len(obs_list)))()
     for idx, o in enumerate(obs_list):
@@ -278,6 +281,10 @@ def run_metal_batch_rollout(
         obs_arr[idx].vx = float(o.get("vx", 0.0))
         obs_arr[idx].vy = float(o.get("vy", 0.0))
         obs_arr[idx].target_l = float(o.get("targetL", o["l"]))
+        obs_arr[idx].v_des = float(o.get("vDes", o.get("vx", 0.0)))
+        obs_arr[idx].origin_l = float(o.get("originL", o["l"]))
+        obs_arr[idx].politeness = float(o.get("politeness", 0.45))
+        obs_arr[idx].is_cut_in = 1 if str(o.get("dynMode", "static")) == "cut_in" else 0
 
     rg_buf = (ctypes.c_float * rg["n"])(*rg["vCap"])
     flat_l: List[float] = []
@@ -321,7 +328,7 @@ def run_metal_batch_rollout(
         reason = _REASON_MAP.get(int(o.reason_code), "")
 
         terms = {
-            "response": 0.0, "order": 0.0, "acceleration": 0.0, "deviation": 0.0,
+            "response": float(o.t_response), "order": 0.0, "acceleration": 0.0, "deviation": 0.0,
             "obstacle": float(o.t_obstacle), "edge": float(o.t_edge),
             "uncertainty": 0.0, "pressure": 0.0, "noiseAccel": 0.0, "noiseJerk": 0.0, "followDrop": 0.0,
             "duration": 0.55 * float(o.elapsed), "speed": 2.4 * float(o.t_v_loss_int),
