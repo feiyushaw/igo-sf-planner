@@ -122,6 +122,26 @@ class TestGmmIgo(unittest.TestCase):
         self.assertAlmostEqual(sum(gmm["weights"]), 1.0, delta=0.01)
         self.assertLessEqual(gmm["switches"], 6, "Hysteresis should keep mode switches low")
 
+    def test_infeasible_population_descends_gradient_instead_of_freezing(self) -> None:
+        """When all samples are infeasible (newly blocked far corridor), active mode must
+        descend the least-infeasible gradient and widen std rather than freezing in place."""
+        gmm = GMMState()
+        gmm.active_mode = 0
+        ml_k, sl_k, mv_k, sv_k, mc_k, sc_k = gmm.extract_window(0, 6, 2.4, False, 1.5)
+        ml_k[0] = [2.45] * 6
+        pop = [
+            {"lA": [2.45, 2.45, 2.45, 2.45, 2.45, 2.45], "vA": [0.95] * 6, "cA": list(mc_k[0]), "res": {"valid": False, "branchScore": 2200.0}},
+            {"lA": [2.40, 2.40, 2.40, 2.20, 1.40, -0.90], "vA": [0.90] * 6, "cA": list(mc_k[0]), "res": {"valid": False, "branchScore": 1150.0}},
+            {"lA": [2.35, 2.35, 2.35, 2.10, 1.10, -1.10], "vA": [0.88] * 6, "cA": list(mc_k[0]), "res": {"valid": False, "branchScore": 1100.0}},
+        ]
+        upd = gmm.update_from_population(
+            pop, ml_k, sl_k, mv_k, sv_k, mc_k, sc_k,
+            6, 9, 0.72, 0.38, 0.48, 0.30, 1.5, 2.4, lambda d, s: d,
+        )
+        self.assertEqual(upd["validModes"], [])
+        self.assertLess(ml_k[0][5], 1.0)
+        self.assertGreaterEqual(sl_k[0][5], 1.45)
+
 
 if __name__ == "__main__":
     unittest.main()

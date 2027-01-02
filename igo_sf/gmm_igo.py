@@ -68,7 +68,7 @@ def _normalized_component_distance(
     M: int,
 ) -> float:
     """Dimensionless joint (l, v) separation between two GMM components."""
-    n_k = max(1, min(M, 4))
+    n_k = max(1, M)
     dl2 = sum(((ml_a[i] - ml_b[i]) / 1.1) ** 2 for i in range(n_k)) / n_k
     dv2 = sum(((mv_a[i] - mv_b[i]) / 0.22) ** 2 for i in range(n_k)) / n_k
     return math.sqrt(dl2 + dv2)
@@ -203,7 +203,7 @@ class GMMState:
         n_s = len(samples)
         if n_s == 0:
             return [], 0.0
-        n_use = max(1, min(M, 5))
+        n_use = max(1, M)
         resps: List[List[float]] = []
         ent_sum = 0.0
         log_pis = [math.log(max(1e-3, self.weights[k])) for k in range(GMM_K)]
@@ -290,6 +290,11 @@ class GMMState:
         mode_feas_cnt: List[int] = [0, 0, 0]
         mode_brake_safe: List[bool] = [False, False, False]
 
+        # If NO feasible samples exist anywhere in the population, fall back to
+        # least-infeasible IGO natural-gradient descent (matching unimodal IGO / CEM / CMA-ES)
+        # so the mixture actively deforms out of newly blocked corridors instead of freezing.
+        pop_sorted_infeas = sorted(range(len(pop)), key=lambda i: _lex_key(pop[i])) if n_f == 0 else []
+
         # M-step: per-component responsibility-weighted IGO natural-gradient update
         for k in range(GMM_K):
             # Samples where component k has meaningful responsibility (r_{ik} >= 0.15)
@@ -300,10 +305,47 @@ class GMMState:
             mode_feas_cnt[k] = len(k_feas)
 
             if not k_pool:
+                if n_f == 0 and pop_sorted_infeas:
+                    # Global infeasible-regime recovery: deform component means toward
+                    # least-infeasible trajectories while preserving wide exploration std.
+                    if k == self.active_mode:
+                        inf_pool = pop_sorted_infeas[: max(2, min(len(pop_sorted_infeas), 5))]
+                        use_resp = False
+                    else:
+                        k_inf = [i for i in pop_sorted_infeas if resps_all[i][k] >= 0.15]
+                        inf_pool = k_inf[: max(2, min(len(k_inf), 4))] if k_inf else []
+                        use_resp = True
+                    if inf_pool:
+                        mu_inf = len(inf_pool)
+                        raw_w = [
+                            (resps_all[inf_pool[r]][k] if use_resp else 1.0)
+                            * max(1e-3, math.log(mu_inf + 0.5) - math.log(r + 1))
+                            for r in range(mu_inf)
+                        ]
+                        ws = sum(raw_w)
+                        if ws > 1e-12:
+                            wts = [w / ws for w in raw_w]
+                            for i in range(M):
+                                tgt_l = sum(wts[r] * pop[inf_pool[r]]["lA"][i] for r in range(mu_inf))
+                                tgt_v = sum(wts[r] * pop[inf_pool[r]]["vA"][i] for r in range(mu_inf))
+                                ol, ov = ml_k[k][i], mv_k[k][i]
+                                ml_k[k][i] = clamp(ol + update_mean_fn(eta_mu * (tgt_l - ol), 0.55), L_LO, L_HI)
+                                mv_k[k][i] = clamp(ov + update_mean_fn(eta_mu * (tgt_v - ov), 0.16), V_LO, V_HI)
+                                vl = sum(wts[r] * (pop[inf_pool[r]]["lA"][i] - ol) ** 2 for r in range(mu_inf))
+                                vv = sum(wts[r] * (pop[inf_pool[r]]["vA"][i] - ov) ** 2 for r in range(mu_inf))
+                                sl_k[k][i] = clamp(max(1.45, math.sqrt((1.0 - eta_sig) * sl_k[k][i] ** 2 + eta_sig * vl)), 0.16, 1.85)
+                                sv_k[k][i] = clamp(max(0.28, math.sqrt((1.0 - eta_sig) * sv_k[k][i] ** 2 + eta_sig * vv)), 0.06, 0.34)
+                            for d in range(c_dim):
+                                tgt_c = sum(wts[r] * pop[inf_pool[r]]["cA"][d] for r in range(mu_inf))
+                                oc = mc_k[k][d]
+                                mc_k[k][d] = clamp(oc + update_mean_fn(eta_mu_c * (tgt_c - oc), _C_SIG0[d]), C_LO[d], lead_cap if d == 1 else C_HI[d])
+                                sc_k[k][d] = clamp(max(sc_k[k][d], _C_SIG0[d]), _C_SIG_MIN[d], _C_SIG_MAX[d])
+                            continue
                 # Gently widen variance so empty component can rediscover a corridor next round
+                sl_floor = 1.55 if n_f == 0 else 0.78
                 for i in range(M):
-                    sl_k[k][i] = clamp(max(sl_k[k][i], 0.72), 0.16, 1.45)
-                    sv_k[k][i] = clamp(max(sv_k[k][i], 0.24), 0.06, 0.34)
+                    sl_k[k][i] = clamp(max(sl_k[k][i], sl_floor), 0.16, 1.85)
+                    sv_k[k][i] = clamp(max(sv_k[k][i], 0.28 if n_f == 0 else 0.24), 0.06, 0.34)
                 continue
 
             best_i = min(k_pool, key=lambda i: _lex_key(pop[i]))
@@ -331,7 +373,7 @@ class GMMState:
                 mv_k[k][i] = clamp(ov + update_mean_fn(eta_mu * (tgt_v - ov), 0.14), V_LO, V_HI)
                 vl = sum(wts[r] * (pop[k_pool_sorted[r]]["lA"][i] - ol) ** 2 for r in range(mu_k))
                 vv = sum(wts[r] * (pop[k_pool_sorted[r]]["vA"][i] - ov) ** 2 for r in range(mu_k))
-                sl_k[k][i] = clamp(math.sqrt((1.0 - eta_sig) * sl_k[k][i] ** 2 + eta_sig * vl), 0.14, 1.45)
+                sl_k[k][i] = clamp(math.sqrt((1.0 - eta_sig) * sl_k[k][i] ** 2 + eta_sig * vl), 0.14, 1.85)
                 sv_k[k][i] = clamp(math.sqrt((1.0 - eta_sig) * sv_k[k][i] ** 2 + eta_sig * vv), 0.05, 0.34)
 
             for d in range(c_dim):
