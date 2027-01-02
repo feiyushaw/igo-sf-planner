@@ -137,5 +137,5 @@
 ## 7. 下一阶段科学收敛与外部验证路线图（Roadmap）
 
 - [x] **Phase 1 & 2（工程稳定与数学/安全一致性 — 已完成）**：修复 Ubuntu/macOS CI 阻断（Metal 平台隔离、Linux `.so` 编译、`/original` 契约）、修复有符号纵向 Lyapunov 严格正定性、统一主规划与终端 Layer 1/2 的双分支交互模型、修正文档理论定位与边界声明。
-- [ ] **Phase 3（科学统计验证）**：多随机种子 / 多初值 / 多种他车意图扰动下的 10–15 s 连续闭环统计实验，并与 iLQR、CEM、MPPI、CMA-ES 建立公平对比基准。
-- [ ] **Phase 4（外部场景与 E2E 后端接口）**：建立 **nuPlan** 场景适配器与外部 E2E 初始轨迹输入接口（支持 Test-Time Optimization 后端精修），并在 nuPlan mini 闭环回放上验证 Python/C 一致性。
+- [x] **Phase 3（多随机种子科学统计验证 — 已完成）**：实现纯原理驱动基线 `CEM` / `MPPI` / `Sep-CMA-ES`（`igo_sf/baselines.py`），完成 `10 seeds × 4 scenarios × 6 planners = 240` 组 `10.0 s` 连续闭环配对统计评测，详见 [docs/phase3_validation_report.md](phase3_validation_report.md)。
+- [ ] **Phase 4（外部真实场景验证 — 纯 Principle-Based）**：建立 **nuPlan** 场景回放适配器（纯原理驱动，不依赖端到端神经网络先验），在真实道路拓扑与交通流闭环回放上验证 Python/C 后端一致性与规划安全性。

@@ -90,11 +90,24 @@ uv run python benchmarks/bench_cpu_vs_metal.py
 
 ---
 
-## Internal Benchmark Results (Deterministic Presets)
+## Statistical Validation & Benchmarks (Purely Principle-Based)
 
-> Note: The numbers below are deterministic single-run internal preset benchmarks (`5 presets × 4 configs = 20 runs`, `3.5 s` each), not multi-seed statistical generalization evaluations or nuPlan closed-loop replays.
+### 1. Phase 3 Multi-Seed Statistical Evaluation (`10 seeds × 4 randomized scenarios × 6 planners = 240` paired `10.0 s` trials)
 
-### 4-Way Synergy Ablation (`benchmarks/bench_gmm_game_ablation.py`, Mode 2 Terminal, 5 Presets × 4 Configs)
+Full per-scenario tables and honest trade-off analysis: **[docs/phase3_validation_report.md](docs/phase3_validation_report.md)**.
+
+| Method (Pure Principle-Based) | Coll-Free (%) | MinGap Mean / Min (m) | Worst Curb (m) | Avg Speed (m/s) | RMS Jerk (m/s³) | Steer TV | Solve Mean / P95 (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| iLQR (Spatial 6D) | 100.0% | 1.79 / 0.08 | -0.396 | 7.73 ± 0.52 | 5.84 | 0.793 | 94.0 / 114.8 |
+| CEM | 100.0% | 0.46 / 0.07 | 0.272 | 10.34 ± 0.50 | 2.98 | **0.172** | 8.5 / **15.6** |
+| MPPI | 100.0% | 0.44 / 0.12 | **0.277** | 10.26 ± 0.64 | 3.22 | 0.176 | 9.7 / 17.2 |
+| Sep-CMA-ES | 100.0% | **0.49** / 0.17 | 0.139 | **10.34 ± 0.55** | 3.02 | 0.180 | **8.4** / 16.0 |
+| IGO-SF (Unimodal) | 100.0% | 0.47 / **0.19** | 0.266 | 10.28 ± 0.56 | 3.05 | 0.179 | 10.7 / 20.3 |
+| GMM-IGO (Multimodal) | 100.0% | 0.48 / 0.11 | 0.235 | 10.15 ± 1.05 | **2.68** | 0.174 | 12.1 / 28.1 |
+
+> Key takeaways: (1) All 5 sampling planners on the saturation-forwarding manifold strongly outperform Spatial 6D iLQR (`0` curb violations vs `-0.396 m`, `+33%` speed, `-50%` jerk, `8–11×` faster). (2) `IGO-SF (Uni)` achieves the largest worst-case OBB clearance (`0.19 m`); `GMM-IGO` achieves the lowest overall RMS jerk (`2.68 m/s³`) and leads every metric on symmetric multimodal scenarios (`S2`: `10.52 ± 0.18 m/s`, `2.03 m/s³` jerk), with an observed `1.4×` solve-time overhead and one conservative speed outlier on curved pinch seed #10.
+
+### 2. Deterministic Internal Preset Ablation (`benchmarks/bench_gmm_game_ablation.py`, 5 Presets × 4 Configs)
 
 | Preset | Configuration | Collisions | Avg Speed (m/s) | Steer TV | Mode Switches | Solve (ms/replan) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -134,7 +147,9 @@ igo-sf-planner/
 │   └── workbench.py / workbench_server.py / workbench_ui.html / workbench_client.js
 ├── tests/                          # 7 test suites (48 tests covering Python, C & Metal GPU parity)
 ├── benchmarks/                     # Ablation, golden regression & CPU-vs-Metal benchmarks
-├── docs/optimization_design.md     # Full theory mapping, math specs & v1.0 roadmap
+├── docs/
+│   ├── optimization_design.md      # Full theory mapping, math specs & roadmap
+│   └── phase3_validation_report.md # 240-trial multi-seed statistical benchmark report
 ├── scripts/build_standalone_html.py # Standalone GitHub Pages HTML builder
 └── .github/workflows/ci.yml        # GitHub Actions CI (Ubuntu + macOS)
 ```

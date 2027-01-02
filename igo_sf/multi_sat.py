@@ -4,6 +4,16 @@ import math
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .baselines import (
+    OPT_MODE_CEM,
+    OPT_MODE_CMAES,
+    OPT_MODE_IGO,
+    OPT_MODE_MPPI,
+    SepCMAESState,
+    get_igo_opt_mode,
+    update_cem,
+    update_mppi,
+)
 from .coupled_game import (
     BELIEF_BRANCH_MIN_W,
     POL_ASSERT,
@@ -177,11 +187,13 @@ class MultiSatSolver:
         self.is_ego_solver = is_ego_solver
         self.eval_tracker = EvaluationTracker()
         self.gmm_state = GMMState()
+        self.cmaes_state = SepCMAESState()
         self.tracks: Dict[int, Dict[str, Any]] = {}
         self.reset()
 
     def reset(self) -> None:
         self.gmm_state.reset()
+        self.cmaes_state.reset()
         self.muL: Dict[int, float] = {}
         self.sigL: Dict[int, float] = {}
         self.muV: Dict[int, float] = {}
@@ -1953,7 +1965,8 @@ class MultiSatSolver:
                 noise["saturated"] += 1
             return sat_c2(delta, scale * gain)
 
-        gmm_enabled = bool(self.is_ego_solver and get_igo_gmm_mode(p) == 1)
+        opt_mode = get_igo_opt_mode(p) if self.is_ego_solver else OPT_MODE_IGO
+        gmm_enabled = bool(self.is_ego_solver and opt_mode == OPT_MODE_IGO and get_igo_gmm_mode(p) == 1)
         gmm_diag: Optional[Dict[str, Any]] = None
         if gmm_enabled:
             gmm_ml, gmm_sl, gmm_mv, gmm_sv, gmm_mc, gmm_sc = self.gmm_state.extract_window(
@@ -2157,6 +2170,18 @@ class MultiSatSolver:
                     alt_k = min(other_modes, key=lambda k: float(gmm_last_upd["modeScores"][k]))
                     if gmm_last_upd["modeBest"][alt_k] is not None:
                         alt_mode_res = gmm_last_upd["modeBest"][alt_k]["res"]
+            elif opt_mode == OPT_MODE_CEM:
+                mu_eff = update_cem(pop, ml, sl, mv, sv, mc, sc, M, C_DIM, lead_cap, update_mean)
+                n_valid_modes = 1 if feas_pop else 0
+                mf_pool = pop[: max(2, min(4, len(pop)))]
+            elif opt_mode == OPT_MODE_MPPI:
+                mu_eff = update_mppi(pop, ml, sl, mv, sv, mc, sc, M, C_DIM, lead_cap, update_mean)
+                n_valid_modes = 1 if feas_pop else 0
+                mf_pool = pop[: max(2, min(4, len(pop)))]
+            elif opt_mode == OPT_MODE_CMAES:
+                mu_eff = self.cmaes_state.update(pop, ml, sl, mv, sv, mc, sc, M, C_DIM, lead_cap, update_mean)
+                n_valid_modes = 1 if feas_pop else 0
+                mf_pool = pop[: max(2, min(4, len(pop)))]
             else:
                 clusters: List[List[Dict[str, Any]]] = [[], [], []]
                 n_k = min(3, M)
