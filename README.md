@@ -3,13 +3,15 @@
 **Saturation-Forwarding Information-Geometric Optimization (IGO-SF) Motion Planner & Interactive Autonomous Driving Workbench**
 
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-0891b2?style=flat-square)](https://feiyushaw.github.io/igo-sf-planner/)
-[![Status](https://img.shields.io/badge/Status-v0.9--beta-7c3aed?style=flat-square)](docs/optimization_design.md)
+[![Status](https://img.shields.io/badge/Status-v0.9--beta%20Research%20Prototype-7c3aed?style=flat-square)](docs/optimization_design.md)
 [![Zero Dependencies](https://img.shields.io/badge/Python-3.9%2B%20stdlib%20only-2563eb?style=flat-square)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669?style=flat-square)](LICENSE)
 
+> **Scope note:** This repository is a **multimodal motion planning research workbench** built on a 6D kinematic Frenet vehicle model (`v <= 18 m/s`) and synthetic internal test scenarios — not a production L4 Robotaxi planner.
+>
 > **Interactive Browser Demo (60 FPS, zero install):**
 > 👉 **[https://feiyushaw.github.io/igo-sf-planner/](https://feiyushaw.github.io/igo-sf-planner/)**
-> Click on the road to drop rotated obstacles, hold `Space` to apply continuous lateral/longitudinal disturbances, drag the dual-axis `t × τ` replay scrubber, and toggle between single-peak IGO, Joint `(l, v)` Soft-EM GMM-IGO, Belief-Space Coupled Stackelberg Game, Spatial 6D iLQR, and Reactive CBF across 37 presets.
+> Click on the road to drop rotated obstacles, hold `Space` to apply continuous lateral/longitudinal disturbances, drag the dual-axis `t × τ` replay scrubber, and compare single-peak IGO, responsibility-weighted multimodal GMM-IGO, belief-conditioned reactive multi-agent rollout, Spatial 6D iLQR, and Reactive CBF across 37 presets.
 
 ---
 
@@ -20,20 +22,19 @@
    - Jointly optimizes spatial knots $(l_{1:M}, v_{1:M})$ and controller timing/saturation parameters $c_{1:9}$ on the statistical manifold via antithetic IGO natural-gradient updates.
    - Includes 3 baseline solvers for head-to-head comparison: **Spatial 6D Dual-Loop iLQR** (`ilqr_satfwd`, `ilqr_hardclip`) and **Reactive Saturation-Forwarding CBF** (`satfwd_cbf`).
 
-2. **Zero-Magic-Number 3-Layer Terminal Evaluation (`igo_sf/terminal_eval.py`)**
-   - **Layer 1 (Lexicographic Braking-Invariant Safety Gate)**: Evaluates emergency-stop reachability ($x_N \in \mathcal{X}_{\text{safe}}$) as a pure lexicographic constraint `(valid, brakeSafe, brakeViolation, score)`—zero hand-tuned exterior penalty weights.
-   - **Layer 2 (Frozen Nominal Rollout $J_{\text{tail}}$)**: Rolls out a fixed stabilizing saturation-forwarding law $\pi_{\text{nom}}$ for $T_{\text{tail}} = 2.0\text{ s}$ reusing the exact main-horizon stage cost $\ell(x, u)$ (Rollout-based MPC).
-   - **Layer 3 (Analytical Continuous Lyapunov Residual $V_{\text{res}}$)**: Solves the closed-form continuous Lyapunov equations $A_{\text{cl}}(v)^T P(v) + P(v) A_{\text{cl}}(v) = -Q_{\text{stage}}(v)$ (residual $< 10^{-12}$) for both 3D lateral and 2D longitudinal closed-loop nominal dynamics, wrapped in a single-parameter bounded-gradient log envelope:
+2. **3-Layer Terminal Evaluation with Consistent Interaction Branches (`igo_sf/terminal_eval.py`)**
+   - **Layer 1 (Lexicographic Jerk-Limited Braking Feasibility Gate)**: Runs a deterministic discrete-time closed-loop emergency stop rollout from $x_N$ to $v = 0$ (continuing the evolved Yield/Assert dual interaction branches whenever coupled mode is active) and ranks candidates lexicographically by `(valid, brakeSafe, brakeViolation, score)`—zero hand-tuned exterior penalty weights. *(Note: this is a discrete rollout feasibility check, not a formal robust invariant-set or reachability-tube certificate.)*
+   - **Layer 2 (Frozen Nominal Rollout $J_{\text{tail}}$)**: Rolls out a fixed stabilizing saturation-forwarding law $\pi_{\text{nom}}$ for $T_{\text{tail}} = 2.0\text{ s}$ (also continuing the evolved dual interaction branches) reusing the exact main-horizon stage cost $\ell(x, u)$ (Rollout-based MPC).
+   - **Layer 3 (Analytical Continuous Lyapunov Residual $V_{\text{res}}$)**: Solves the closed-form continuous Lyapunov equations $A_{\text{cl}}(v)^T P(v) + P(v) A_{\text{cl}}(v) = -Q_{\text{stage}}(v)$ (residual $< 10^{-12}$) for both 3D lateral and 2D longitudinal closed-loop nominal dynamics with **signed** longitudinal velocity error $\Delta v = v - v_{\text{road}}$ (strictly positive definite for both underspeed and overspeed), wrapped in a bounded-gradient log envelope:
      $$V_{\text{res}}(\tilde{x}) = c_{\text{sat}} \ln\!\left(1 + \frac{\tilde{x}^T P(v)\tilde{x}}{c_{\text{sat}}}\right)$$
 
-3. **True Joint $(l, v)$ Soft-EM Multi-Modal GMM-IGO (`igo_sf/gmm_igo.py`)**
-   - Maintains $K = 3$ persistent Gaussian components with **no hard-coded geometric lane splits**.
-   - E-step soft posterior responsibilities $r_{ik} \propto \pi_k\,\mathcal{N}((l_i, v_i) \mid \mu^{(k)}, \Sigma^{(k)})$ enable both lateral homotopy separation (left vs. right bypass) and **same-lane longitudinal bimodal emergence** (assert/beat vs. yield/follow).
-   - Includes normalized $(l, v)$ mode-collapse repulsion and scale-free `4%` relative mode hysteresis.
+3. **Responsibility-Weighted Rank-Based Multimodal GMM-IGO (`igo_sf/gmm_igo.py`)**
+   - Maintains $K = 3$ persistent diagonal Gaussian components in joint $(l, v)$ trajectory space without hard-coded geometric lane splits.
+   - Near-horizon soft posterior responsibilities $r_{ik}$, rank-based IGO natural-gradient updates, elite Boltzmann component weight updates, normalized $(l, v)$ collapse repulsion, and scale-free `4%` relative mode hysteresis enable both lateral homotopy separation and same-lane longitudinal speed-mode separation.
 
-4. **Belief-Space Risk-Sensitive Multi-Agent Coupled Stackelberg Game (`igo_sf/coupled_game.py`)**
+4. **Belief-Conditioned Action-Dependent Multi-Agent Reactive Model (`igo_sf/coupled_game.py`)**
    - Online per-vehicle 3-intent Bayesian posterior tracker (`yield` $p=0.85$, `neutral` $p=0.45$, `assert` $p=0.05$) projected onto dual rollout branches with weights $w_Y = P(\text{yield}) + 0.5 P(\text{neutral})$ and $w_A = P(\text{assert}) + 0.5 P(\text{neutral})$.
-   - Eliminates the Certainty-Equivalence "average politeness trap" by rolling out both Yield and Assertive branches synchronously inside Ego's rollout with smooth $C^1$ logistic gap-claim coupling, inter-agent convoy IDM spacing, chance-constrained hard OBB clearance ($w_A \ge 0.15$), and CVaR assertive tail risk.
+   - Stackelberg-inspired leader–follower closed-loop response model (smooth $C^1$ logistic gap-claim + inter-agent convoy IDM; not a full bi-level equilibrium solver) rolled out synchronously across **both main rollout and terminal evaluation (Layer 1 & Layer 2)** with chance-constrained hard OBB clearance ($w_A \ge 0.15$) and CVaR assertive tail risk.
 
 5. **Interactive Trajectory Publishing & Dual-Axis `t × τ` Replay (`igo_sf/interactive_pub.py`)**
    - Publishes per-agent belief-space dual modal paths (`[Yield, Assert]`), expected trajectories, amber conflict windows, and closed-loop prediction residuals, alongside an interactive **ST Space-Time Diagram** and immutable per-frame snapshots.
@@ -89,9 +90,11 @@ uv run python benchmarks/bench_cpu_vs_metal.py
 
 ---
 
-## Verified Benchmark Results
+## Internal Benchmark Results (Deterministic Presets)
 
-### 4-Way Synergy Ablation (`benchmarks/bench_gmm_game_ablation.py`, Mode 2 Terminal, 3.5 s, 20/20 Zero Collisions)
+> Note: The numbers below are deterministic single-run internal preset benchmarks (`5 presets × 4 configs = 20 runs`, `3.5 s` each), not multi-seed statistical generalization evaluations or nuPlan closed-loop replays.
+
+### 4-Way Synergy Ablation (`benchmarks/bench_gmm_game_ablation.py`, Mode 2 Terminal, 5 Presets × 4 Configs)
 
 | Preset | Configuration | Collisions | Avg Speed (m/s) | Steer TV | Mode Switches | Solve (ms/replan) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |

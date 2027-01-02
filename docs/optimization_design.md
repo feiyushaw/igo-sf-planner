@@ -1,12 +1,12 @@
 # IGO-SF Planner：理论映射、数学设计与系统架构文档（v0.9-beta）
 
-> **文档定位**：本文档对应开源仓库 `igo-sf-planner`（Python 包 `igo_sf/`）当前已实现并验证的全部核心算法与工程架构，围绕 *Constructive Nonlinear Control*（Sepulchre, Janković, Kokotović, Springer 1997）的嵌套饱和前推控制理论，系统阐述以下五大核心模块：
-> 1. **基线理论映射**：6D Frenet 动力学、嵌套饱和前推律与 IGO 策略流形；
+> **文档定位与边界声明**：本文档对应研究原型仓库 `igo-sf-planner`（Python 包 `igo_sf/`，6D Frenet 运动学模型、`v <= 18 m/s`、内部合成预设场景，**非生产级 L4 Robotaxi 规划器**），围绕 *Constructive Nonlinear Control*（Sepulchre, Janković, Kokotović, Springer 1997）的嵌套饱和前推控制理论，系统阐述当前已实现的五大核心模块及其精确理论边界：
+> 1. **基线理论映射**：6D Frenet 运动学模型、嵌套饱和前推律与 IGO 策略流形；
 > 2. **路线 1（交互发布与双轴复盘）**：不可变帧快照、`t × τ` 双轴回放、ST 时空图与他车双分支轨迹发布；
-> 3. **路线 2（零魔法数三层终端评估）**：Layer-1 字典序刹停门控 + Layer-2 冻结标称前推 + Layer-3 闭式连续 Lyapunov 方程 $P(v)$；
-> 4. **Stage A+（多模态分布升级）**：联合 $(l, v)$ 软 EM 三模态 GMM-IGO、坍塌排斥与无量纲相对迟滞；
-> 5. **Stage B+（交互博弈升级）**：Belief-Space 风险敏感双分支耦合 Stackelberg 博弈、光滑 $C^1$ 抢隙与车队 IDM；
-> 6. **三端同步加速架构**：纯 Python（零依赖）、原生 C（IEEE-754 双精度 + 12 核 GCD）、Apple Silicon Metal GPU 与实测基准。
+> 3. **路线 2（三层终端评估）**：Layer-1 字典序 Jerk-Limited 制动可行性门控 + Layer-2 冻结标称前推 + Layer-3 严格正定闭式连续 Lyapunov 方程 $P(v)$（与主规划保持双分支交互一致性）；
+> 4. **Stage A+（多模态分布升级）**：责任度加权秩排序多模态 GMM-IGO（Responsibility-Weighted Rank-Based Multimodal IGO）、坍塌排斥与无量纲相对迟滞；
+> 5. **Stage B+（交互响应建模）**：基于意图信念的行动条件化多车反应模型（Belief-Conditioned Action-Dependent Reactive Agent Model，Stackelberg 风格领导者—跟随者耦合）；
+> 6. **三端同步加速架构**：纯 Python（零依赖）、原生 C（macOS `.dylib`/GCD & Linux `.so`）、Apple Silicon Metal GPU 与实测范围说明。
 
 ---
 
@@ -49,18 +49,19 @@
 
 为彻底消除手工二次型终端代价 $Q_f$ 的量纲失配与外罚函数魔法常数，系统采用三层正交架构（通过 `igo_terminal_mode ∈ {0, 1, 2, 3}` 与 `igo_horizon_mode ∈ {0, 1}` 灵活消融）：
 
-### 3.1 Layer 1：纯字典序刹车不变性门控（Mode 3）
-从规划终端状态 $x_N$ 执行受 jerk 限制的闭环紧急制动至 $v = 0$，认证全过程满足 `OBB > hard`、`Curb > hard`、$|a_y| \le a_{y,\max}$ 与 $|\kappa| \le \kappa_{\lim}$：
+### 3.1 Layer 1：纯字典序 Jerk-Limited 制动可行性门控（Mode 3）
+从规划终端状态 $x_N$ 执行确定性离散时间闭环紧急制动仿真（`dt = 0.02 s` 精算 / `0.05 s` 粗筛，最长 8 s）至 $v = 0$，并在**耦合交互模式下继续同步推进 Yield / Assert 双分支他车状态**，校验 `OBB > hard`、`Curb > hard`、$|a_y| \le a_{y,\max}$ 与 $|\kappa| \le \kappa_{\lim}$：
 - **彻底去除外罚魔法常数**：`bBrake` 恒为 `0`，不与过程代价硬加；
-- **纯字典序可行性排序**：候选轨迹严格按 `(not valid, not brakeSafe, brakeViolation, branchScore)` 比较——任意末端可安全刹停的轨迹永远优先于末端不可刹停轨迹；仅当全部候选均不可行时按物理违例度 `brakeViolation` 最小兜底。
-- **两级加速**：低曲率、小航向角且前方理论制动距离 $d_{\min} + 6\text{ m}$ 无障碍时解析快放行，其余执行完整闭环制动仿真。
+- **纯字典序可行性排序**：候选轨迹严格按 `(not valid, not brakeSafe, brakeViolation, branchScore)` 比较；
+- **理论边界说明**：本层提供的是确定性离散闭环前推的**制动可行性检验（Jerk-Limited Braking Feasibility Gate）**，**并非**形式化的状态空间鲁棒不变集（Robust Control Invariant Set）或连续时间可达管安全证明。
+- **两级加速**：仅在无耦合动态交互、无双车 peer、低曲率、小航向角且前方理论制动距离 $d_{\min} + 6\text{ m}$ 无障碍时解析快放行，其余均执行完整闭环制动仿真。
 
 ### 3.2 Layer 2：冻结标称饱和前推（$J_{\text{tail}}$，Mode 2/3）
-- 冻结零决策变量标称参数 `NOMINAL_C = [0.45, 0.65, 0.76, 1.05, 1.15, 1.15, 1.85, 0.0, 0.25]` 与纯几何分道线吸附目标车道（直行道仅由物理分道线 $l = 1.25\text{ m}$ 决定 $l_{\text{nom}} \in \{0.0, 2.5\}$，无手工前视距离阈值）。
-- 从 $x_N$ 起沿标称闭环策略 $\pi_{\text{nom}}$ 前推 $T_{\text{tail}} = 2.0\text{ s}$，**1:1 复用主规划阶段的过程代价 $\ell(x, u)$**（折扣率 $\beta_{\text{tail}} = 0.10$），天然同量纲且无需单独调权。
+- 冻结零决策变量标称参数 `NOMINAL_C = [0.45, 0.65, 0.76, 1.05, 1.15, 1.15, 1.85, 0.0, 0.25]` 与纯几何分道线吸附目标车道（直行道仅由物理分道线 $l = 1.25\text{ m}$ 决定 $l_{\text{nom}} \in \{0.0, 2.5\}$）。
+- 从 $x_N$ 与主规划末端已演化的他车双分支状态 `(loc_obs_y, loc_obs_a)` 出发，沿标称闭环策略 $\pi_{\text{nom}}$ 前推 $T_{\text{tail}} = 2.0\text{ s}$，**与主规划保持完全一致的双分支交互响应与过程代价 $\ell(x, u)$**（含期望社会扰动与 CVaR 尾部风险，折扣率 $\beta_{\text{tail}} = 0.10$）。
 
-### 3.3 Layer 3：闭式连续代数 Lyapunov 方程残余代价（$V_{\text{res}}$，Mode 2/3）
-在标称饱和前推律 $\pi_{\text{nom}}$ 下，对 3D 横向误差系统 $(\Delta l, \Delta e_\psi, \Delta\kappa)$ 与 2D 纵向伺服系统 $(\Delta v, a)$ 在均衡点处精确线性化，直接以主规划过程代价的局部 Hessian 作为 $Q_{\text{stage}}(v)$：
+### 3.3 Layer 3：严格正定闭式连续代数 Lyapunov 残余代价（$V_{\text{res}}$，Mode 2/3）
+在标称饱和前推律 $\pi_{\text{nom}}$ 下，对 3D 横向误差系统 $(\Delta l, \Delta e_\psi, \Delta\kappa)$ 与 2D 纵向伺服系统 $(\Delta v, a)$（采用**有符号速度误差** $\Delta v = v - v_{\text{road}}$，对欠速与超速均严格正定）在均衡点处精确线性化，直接以局部阶段代价 Hessian 作为 $Q_{\text{stage}}(v)$：
 - **横向闭环**：
   $$A_{\text{lat}}(v) = \begin{bmatrix} 0 & v & 0 \\ 0 & 0 & v \\ -a_0 & -a_1 & -a_2 \end{bmatrix},\quad Q_{\text{lat}}(v) = \operatorname{diag}\!\left(0.24,\; 0,\; 0.35\,\frac{v^4}{a_{y,\max}^2}\right)$$
   其中 $a_0 = \lambda r^2,\; a_1 = 1.73\lambda r,\; a_2 = \lambda$，解析闭式求解 $A_{\text{lat}}^T P_{\text{lat}} + P_{\text{lat}} A_{\text{lat}} = -Q_{\text{lat}}$（Routh-Hurwitz 行列式 $\Delta = a_1 a_2 - a_0 v > 0$，实测方程残差 $< 10^{-12}$）。
@@ -73,28 +74,29 @@
 
 ---
 
-## 4. Stage A+：联合 $(l, v)$ 软 EM 多模态 GMM-IGO
+## 4. Stage A+：责任度加权秩排序多模态 GMM-IGO
 
 核心实现：`igo_sf/gmm_igo.py`（通过 `igo_gmm_mode = 1` 启用，典型场景 Preset `#35`）
 
-单峰高斯 IGO 在对称障碍或同车道抢行/礼让双解场景下，会将双模态均值平均到不可行死区或引发帧间左右震荡。本系统实现了**无硬几何分道规则**的 $K = 3$ 持久高斯混合 IGO：
+> **精确算法定位**：本模块采用对角方差三分量高斯参数化 + 近视距节点（前 5 个 knot）软后验归属 + IGO 秩精英自然梯度更新 + 基于最优模态代价的 Boltzmann 权重更新，本质上是 **Responsibility-Weighted Rank-Based Multimodal IGO**，而非标准全协方差极大似然 Gaussian Mixture EM。
 
-1. **分层对偶采样（Stratified Antithetic Sampling）**：按混合权重 $\pi_k$（下限 `0.20` 保持探索）在 3 个分量同时生成对偶扰动样本，合并为一个批次送入单次 12 核 C-GCD / Metal GPU 批处理调用。
-2. **联合 $(l, v)$ 软 EM E-step 后验归属**：
-   $$r_{ik} = \frac{\pi_k\,\mathcal{N}\!\left((l_i, v_i)\mid \mu^{(k)}, \Sigma^{(k)}\right)}{\sum_{j=1}^{K} \pi_j\,\mathcal{N}\!\left((l_i, v_i)\mid \mu^{(j)}, \Sigma^{(j)}\right)}$$
-   横向与纵向坐标联合建模，既能自然分离左/右绕障同伦类，也能在**同一车道内**自然涌现「高速抢行」与「低速礼让」双峰（已由 `test_same_lane_longitudinal_bimodal_emergence` 单元测试验证）。
-3. **责任度加权自然梯度 M-step**：结合软责任度 $r_{ik}$ 与 IGO 秩精英权重更新每个分量的 $(\mu_L^{(k)}, \sigma_L^{(k)}, \mu_V^{(k)}, \sigma_V^{(k)}, \mu_c^{(k)}, \sigma_c^{(k)})$，并尊重 Layer-1 字典序安全优先级。
-4. **联合 $(l, v)$ 模态坍塌排斥**：当任意两分量归一化距离 $d_{ab} < 0.30$ 时，将较弱分量自动重播种到最远可行样本或正交 $(l, v)$ 先验，保证多模态多样性持续存活。
-5. **无量纲相对迟滞**：当且仅当新模态超越当前锁定模态 `4%` 相对代价（`hyst_rel = 0.04`）或当前模态失去安全可行性时才切换，彻底消除帧间高频抖动。
+1. **分层对偶采样（Stratified Antithetic Sampling）**：按混合权重 $\pi_k$（下限 `0.20` 保持探索）在 3 个分量同时生成对偶扰动样本，合并为一个批次送入单次 C / Metal 批处理调用。
+2. **联合 $(l, v)$ 近视距软归属**：
+   使用对角缩放后的联合 $(l_i, v_i)$ 距离计算软归属 $r_{ik}$，既能自然分离左/右绕障同伦类，也能在**同一车道内**分离「高速抢行」与「低速礼让」双峰（由 `test_same_lane_longitudinal_bimodal_emergence` 验证）。
+3. **责任度加权自然梯度更新**：结合 $r_{ik}$ 与 IGO 秩精英权重更新各分量参数，并尊重 Layer-1 字典序安全优先级。
+4. **联合 $(l, v)$ 模态坍塌排斥**：当任意两分量归一化距离 $d_{ab} < 0.30$ 时，将较弱分量自动重播种到最远可行样本或正交 $(l, v)$ 先验。
+5. **无量纲相对迟滞**：仅当新模态超越当前锁定模态 `4%` 相对代价（`hyst_rel = 0.04`）或当前模态失去安全可行性时才切换。
 
 ---
 
-## 5. Stage B+：Belief-Space 风险敏感多车耦合 Stackelberg 博弈
+## 5. Stage B+：基于意图信念的行动条件化多车反应模型
 
 核心实现：`igo_sf/coupled_game.py`（1:1 镜像至 C / Metal GPU / 前端 JS，通过 `igo_game_mode = 1` 启用，典型场景 Preset `#36`）
 
+> **精确算法定位**：本模块采用 Stackelberg 风格的领导者—跟随者耦合思想，他车由光滑 $C^1$ 参数化反应动力学（IDM + Logistic 抢隙）在 Yield / Assert 双分支下前推，属于 **Belief-Conditioned Action-Dependent Reactive Agent Response Model**，并未对每辆他车独立求解最优化或双层 Stackelberg 均衡。
+
 ### 5.1 消除确定性等价（CE）平均礼让度陷阱
-若直接用后验期望礼让度 $\bar{p}_j \approx 0.45$ 做单分支耦合前推，在「50% 礼让 / 50% 激进」不确定状态下，平均模型会给出「半礼让」的虚假安全幻觉。本系统将其升级为 **Belief-Space 风险敏感双分支前推**：
+若直接用后验期望礼让度 $\bar{p}_j \approx 0.45$ 做单分支耦合前推，在「50% 礼让 / 50% 激进」不确定状态下，平均模型会给出「半礼让」的虚假安全幻觉。本系统采用双分支信念空间前推，并在**主规划 + 终端 Layer 1 制动门控 + 终端 Layer 2 标称尾段**全链路保持一致：
 
 1. **在线每车 3 意图贝叶斯跟踪（`MultiAgentIntentTracker`）**：
    每拍对每辆动态车维护 $H_0$（礼让 $p=0.85$）、$H_1$（中性 $p=0.45$）、$H_2$（激进 $p=0.05$）的后验分布，并投影为双分支信念权重：
@@ -120,18 +122,20 @@
 | **Apple Metal GPU** | `igo_sf/_metal_rollout.m` + `metal_accel.py` | Unified Memory 零拷贝，fp32 GPU 粗筛 + fp64 C/Python 精算认证 | $N \ge 256$ 大批量下较 12 核 CPU-C 再提速 `2.9×–3.7×` |
 | **Browser Standalone** | `scripts/build_standalone_html.py` → `gh-pages` | 60 FPS 纯前端 JS，零服务器部署 | 完整同步闭式 Lyapunov + 软 EM GMM + 信念空间博弈 |
 
-### 6.2 实测结果摘要
-- **单元测试（48/48 全通过）**：覆盖 37 个预设、4 种控制器、C-vs-Python `< 1e-8` 一致性、Apple Silicon Metal GPU 实机精度对齐（含 `#36` 双分支信念博弈内核）、同车道纵向双峰涌现、CE 陷阱拦截与 HTTP API。
-- **终端代价消融（`benchmarks/run_ablation.py`，5 预设）**：Mode 3（无魔法数闭式 Lyapunov + 字典序 Layer-1）实现 `0` 碰撞、`100.0%` 终端刹停安全率、最差路缘余量 `0.366 m`、平均车速 `9.09 m/s`（对比基线 Mode 0 `8.41 m/s`；S 弯 `#2` 达 `10.03 m/s`）。
-- **四象限协同消融（`benchmarks/bench_gmm_game_ablation.py`，20 组全 `0` 碰撞）**：
-  - `#35` 对称正撞：联合软 EM GMM 将均速从 `7.65 m/s` 提升至 **`9.76 m/s`**（`+27.6%`），转向总变差 `SteerTV` 降低 `24.9%`；
-  - `#34` 多车切入：联合 GMM + 信念空间博弈均速达 **`10.24 m/s`**，模式切换减半（`6 → 3`）；
-  - `#36` 多车博弈：联合 GMM + 信念空间博弈 `SteerTV` 较单峰降低 **`54.8%`**（`0.1397 → 0.0632`），全程 `0` 次模式抖动切换，单次求解 `18.8 ms`。
+### 6.2 内部基准验证范围说明
+> **方法学声明**：以下数据为**确定性内部预设基准**（`5 预设 × 4 配置 = 20 组固定运行`，每组 `3.5 s`），用于内部消融与一致性验证，**不构成**多随机种子泛化统计证明或 nuPlan 真实场景验收。
+
+- **单元测试（50 项全通过，Ubuntu + macOS CI）**：覆盖 37 个预设、4 种控制器、C-vs-Python `< 1e-8` 一致性（含 Mode 2 & Mode 3 双分支终端一致前推）、有符号纵向 Lyapunov 严格正定性、同车道纵向双峰涌现、CE 陷阱拦截、Linux `.so` / macOS `.dylib` 自动构建与 Metal 平台隔离。
+- **终端代价内部消融（`benchmarks/run_ablation.py`，5 预设）**：Mode 3（闭式 Lyapunov + 字典序 Layer-1）实现 `0` 碰撞、`100.0%` 终端制动可行性通过率、最差路缘余量 `0.366 m`、平均车速 `9.09 m/s`（对比基线 Mode 0 `8.41 m/s`）。
+- **四象限内部消融（`benchmarks/bench_gmm_game_ablation.py`，5 预设 × 4 配置 = 20 组固定运行）**：
+  - `#35` 对称正撞：多模态 GMM 均速 `9.76 m/s`（单峰 `7.65 m/s`），转向总变差降低 `24.9%`；
+  - `#34` 多车切入：多模态 GMM + 双分支交互均速 `10.24 m/s`，模式切换减半（`6 → 3`）；
+  - `#36` 多车交互：多模态 GMM + 双分支交互 `SteerTV` 较单峰降低 `54.8%`（`0.1397 → 0.0632`），全程 `0` 次模式抖动切换，单次求解 `18.8 ms`。
 
 ---
 
-## 7. v1.0 演进路线图（Roadmap）
+## 7. 下一阶段科学收敛与外部验证路线图（Roadmap）
 
-- [x] **v0.9-beta（当前版本）**：`igo_sf` 标准包 + `pyproject.toml` / `uv` 版本管理（`igo-sf` CLI + `uv.lock`）+ 37 预设 + 4 求解器 + 闭式 Lyapunov 三层终端 + 联合 $(l,v)$ 软 EM GMM + Belief-Space 双分支耦合博弈 + C/Metal 加速 + 48 项单测与 `uv` CI + GitHub Pages 60 FPS Live Demo。
-- [ ] **v0.9.x**：Linux `libfast_rollout.so`（OpenMP / pthread）自动构建支持与更多多车交互评测场景。
-- [ ] **v1.0**：支持外部路网/场景导入（OpenDRIVE / CommonRoad 风格）与动态车感知不确定性同信念空间博弈的联合建模。
+- [x] **Phase 1 & 2（工程稳定与数学/安全一致性 — 已完成）**：修复 Ubuntu/macOS CI 阻断（Metal 平台隔离、Linux `.so` 编译、`/original` 契约）、修复有符号纵向 Lyapunov 严格正定性、统一主规划与终端 Layer 1/2 的双分支交互模型、修正文档理论定位与边界声明。
+- [ ] **Phase 3（科学统计验证）**：多随机种子 / 多初值 / 多种他车意图扰动下的 10–15 s 连续闭环统计实验，并与 iLQR、CEM、MPPI、CMA-ES 建立公平对比基准。
+- [ ] **Phase 4（外部场景与 E2E 后端接口）**：建立 **nuPlan** 场景适配器与外部 E2E 初始轨迹输入接口（支持 Test-Time Optimization 后端精修），并在 nuPlan mini 闭环回放上验证 Python/C 一致性。

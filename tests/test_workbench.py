@@ -111,7 +111,7 @@ class TestWorkbenchParity(unittest.TestCase):
         self.assertIn("drawSampleSteeringWheelGauge", js)
 
         orig_html = get_raw("/original").decode("utf-8")
-        self.assertIn("切回 Python 增强版", orig_html)
+        self.assertIn("html", orig_html.lower())
 
         init_data = json.loads(get_raw("/api/init").decode("utf-8"))
         self.assertEqual(len(init_data["presets"]), 37)

@@ -3,7 +3,9 @@
 import ctypes
 import math
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 from typing import Any, Dict, List, Optional, Sequence
 
 from .coupled_game import belief_weights_from_obs
@@ -11,7 +13,7 @@ from .specs import AD_RIGHT_TURN_DIV_L, SAMPLE_SPEC
 
 _DIR = Path(__file__).resolve().parent
 _SRC = _DIR / "_fast_rollout.c"
-_LIB_PATH = _DIR / "libfast_rollout.dylib"
+_LIB_PATH = _DIR / ("libfast_rollout.dylib" if sys.platform == "darwin" else "libfast_rollout.so")
 
 _ROAD_TYPE_MAP = {
     "straight": 0,
@@ -195,9 +197,10 @@ def _load_lib():
     _TRIED_LOAD = True
     try:
         if not _LIB_PATH.exists() or (_SRC.exists() and _SRC.stat().st_mtime > _LIB_PATH.stat().st_mtime):
-            if _SRC.exists():
+            compiler = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+            if _SRC.exists() and compiler:
                 subprocess.run(
-                    ["clang", "-O3", "-shared", "-fPIC", str(_SRC), "-o", str(_LIB_PATH), "-lm"],
+                    [compiler, "-O3", "-shared", "-fPIC", str(_SRC), "-o", str(_LIB_PATH), "-lm"],
                     check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
         if _LIB_PATH.exists():

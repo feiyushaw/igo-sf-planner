@@ -749,20 +749,44 @@ def build(src_path: Path, out_path: Path) -> Path:
           termCost = Math.max(0.05, endClear) * 0.85 * dl * dl + 6.0 * xEnd[4] ** 2 + 120 * dk * dk + 1.20 * vDef * vDef + 0.08 * xEnd[3] ** 2;
           terminalDiag = { ...terminalDiag, mode: 1, terminalCost: +termCost.toFixed(4) };
         } else {
-          // Layer 1 (Mode 3): Pure Lexicographic Braking-Invariant Feasibility Gate (ZERO magic penalty constants!)
+          // Layer 1 (Mode 3): Pure Lexicographic Jerk-Limited Braking Feasibility Gate (continues dual belief branches when coupled)
           let brakeSafe = true, brakeViol = 0.0, brakeMg = 99, brakeCertTraj = [];
+          const stepBranchLocal = (arr, polC, xCur, hCur) => {
+            const snp = arr.map(o => [o.s, o.l, o.vx || 0, o.len || 4.3]);
+            const srs = new Float64Array(arr.length);
+            for (let oi = 0; oi < arr.length; oi++) {
+              const lo = arr[oi];
+              if (!isDynObsJS(lo)) continue;
+              const oth = snp.filter((_, j) => j !== oi);
+              const [snO, lnO, vxnO, vynO, , srO] = stepCoupledFollowerJS(
+                snp[oi][0], snp[oi][1], snp[oi][2], lo.vDes ?? lo.vx ?? 0,
+                lo.originL ?? snp[oi][1], lo.targetL ?? snp[oi][1], lo.dynMode === 'cut_in',
+                polC, xCur[0], xCur[1], xCur[2], hCur, oth, snp[oi][3],
+              );
+              const yr = Math.abs(vynO) > 1e-4 ? clampVal(Math.atan2(vynO, Math.max(2.5, vxnO)), -0.32, 0.32) : 0;
+              const ww = rollRoad.frenetToWorld(snO, lnO, yr);
+              lo.s = snO; lo.l = lnO; lo.vx = vxnO; lo.vy = vynO;
+              lo.wx = ww.X; lo.wy = ww.Y; lo.bx = Math.cos(ww.yaw); lo.by = Math.sin(ww.yaw);
+              srs[oi] = srO;
+            }
+            return srs;
+          };
           if (termMode === 3 && xEnd[2] > 0.15) {
             const dtB = fastMode ? 0.05 : 0.02, maxB = fastMode ? 140 : 350;
             const aMinB = p.a_min ?? -8.5;
             const dMin = xEnd[2] * xEnd[2] / Math.max(2, 2 * Math.abs(aMinB) * 0.85) + 3.0;
             let needSim = true;
-            if (fastMode && !env.peer && Math.abs(xEnd[4]) < 0.12 && Math.abs(roadK(xEnd[0], p)) < 0.015) {
+            if (fastMode && !env.peer && !coupledOn && Math.abs(xEnd[4]) < 0.12 && Math.abs(roadK(xEnd[0], p)) < 0.015) {
               const cMin = Math.min(AD_ROAD_L_MAX - (xEnd[1] + H), (xEnd[1] - H) - AD_ROAD_L_MIN);
               if (cMin > m.hard + 0.55 && !env.obs.some(o => o.s + o.len * 0.5 >= xEnd[0] - 2 && o.s - o.len * 0.5 <= xEnd[0] + dMin + 6)) needSim = false;
             }
             if (needSim) {
               let xb = xEnd.slice(), wb = w, bb = b.slice(), lfb = xEnd[1], tb = 0;
-              const brkEnv = { ...env, brake: true, target: null, predictNoise: false };
+              const brkY = coupledOn ? locObsY.map(o => ({ ...o })) : null;
+              const brkA = coupledOn ? locObsA.map(o => ({ ...o })) : null;
+              const brkEnv = coupledOn
+                ? { ...rollEnv, obs: brkY, _obsAssert: brkA, brake: true, target: null, predictNoise: false }
+                : { ...env, brake: true, target: null, predictNoise: false };
               let bMc = 99, bAy = 0, finOk = true;
               const bkB = env.peer?.weights ? responseBank(env.peer) : null;
               if (bkB) {
@@ -780,6 +804,7 @@ def build(src_path: Path, out_path: Path) -> Path:
                 if (!fastMode) brakeCertTraj.push([+xb[0].toFixed(3), +xb[1].toFixed(3), +xb[2].toFixed(3)]);
                 if (xb[2] <= 1e-3) break;
                 if (bkB) stepResponses(bkB, env.peer, xb, elapsed + tb + dtB + p.act_delay_ms * .001);
+                if (coupledOn) { stepBranchLocal(brkY, POL_YIELD, xb, dtB); stepBranchLocal(brkA, POL_ASSERT, xb, dtB); }
                 const lb = forward(xb, bb, wb, lfb, dtB, brkEnv, gb, 0, elapsed + tb);
                 const [bnb, mb] = p.tc_ms >= 20 ? heldInput(lb.u, wb, bb, tau, dtB) : shapedActStep(lb.u, wb, bb, tau, dtB);
                 const urb = applyActErr(mb, 1 + p.act_gain_err / 100, p.act_bias);
@@ -808,7 +833,11 @@ def build(src_path: Path, out_path: Path) -> Path:
           const rgT = buildRoadSpeedGrid(xEnd[0], sTailEnd, p);
           const k0T = Math.floor(xEnd[0] / KNOT_DS), mT = Math.max(4, Math.ceil((sTailEnd + 4) / KNOT_DS) - k0T + 1);
           const polNom = makePolicy(k0T, Array(mT).fill(lNom), Array(mT).fill(1.0), NOMINAL_C, rgT, p.v_cruise);
-          const tailEnv = { ...env, pol: polNom, brake: false, end: sTailEnd, predictNoise: false };
+          const tailY = coupledOn ? locObsY.map(o => ({ ...o })) : null;
+          const tailA = coupledOn ? locObsA.map(o => ({ ...o })) : null;
+          const tailEnv = coupledOn
+            ? { ...rollEnv, obs: tailY, _obsAssert: tailA, pol: polNom, brake: false, end: sTailEnd, predictNoise: false }
+            : { ...env, pol: polNom, brake: false, end: sTailEnd, predictNoise: false };
           let xt = xEnd.slice(), wt = w, bt = b.slice(), lft = lf, tauLoc = 0, jTail = 0, tailMg = 99;
           const terminalTail = [], tailTGrid = [];
           const bkT = env.peer?.weights ? responseBank(env.peer) : null;
@@ -834,6 +863,13 @@ def build(src_path: Path, out_path: Path) -> Path:
             const dlt = xt[1] - lNom, rtP = lNom >= AD_RIGHT_TURN_DIV_L ? Math.max(0, (AD_RIGHT_TURN_DIV_L + 0.35) - xt[1]) : 0;
             jTail += disc * ht * (26 * dOt * dOt + 34 * dCt * dCt + hOt + hCt + 0.35 * (ayt / Math.max(1, p.ay_max)) ** 2 + 2.4 * (vDeft * vDeft) / Math.max(9, vDest * vDest) + 0.24 * dlt * dlt + 2.4 * rtP * rtP);
             if (bkT) stepResponses(bkT, env.peer, xt, tCur + ht + p.act_delay_ms * .001);
+            if (coupledOn) {
+              const srY = stepBranchLocal(tailY, POL_YIELD, xt, ht);
+              const srA = stepBranchLocal(tailA, POL_ASSERT, xt, ht);
+              let socS = gt.cvarRate || 0;
+              for (let oi = 0; oi < tailY.length; oi++) socS += obsWPairs[oi][0] * srY[oi] + obsWPairs[oi][1] * srA[oi];
+              jTail += disc * ht * socS / (1.0 + 0.20 * tCur * tCur);
+            }
             const lt = forward(xt, bt, wt, lft, ht, tailEnv, gt, 0, tCur);
             jTail += disc * 1.8 * Math.abs(lt.u[1] - wt);
             const [bnt, mt] = p.tc_ms >= 20 ? heldInput(lt.u, wt, bt, tau, ht) : shapedActStep(lt.u, wt, bt, tau, ht);
@@ -853,10 +889,10 @@ def build(src_path: Path, out_path: Path) -> Path:
           const [pl11, pl12, pl22] = solveClosedLoopLyapunovLonJS(xt[2], vRE, p);
           const dvE = xt[2] - vRE, daE = xt[3];
           const qLon = Math.max(0, pl11 * dvE * dvE + 2 * pl12 * dvE * daE + pl22 * daE * daE);
-          const cSat = 2.0;
+          const cSat = 1.0;
           const vLat = cSat * Math.log1p(qLat / cSat);
           const vLon = cSat * Math.log1p(qLon / cSat);
-          const vRes = vLat + vLon;
+          const vRes = cSat * Math.log1p((qLat + qLon) / cSat);
           const x1 = rn * rn * dlE, x2 = (1.73 / 3) * rn * deE, x3 = dkE / 3;
           const y1 = x1 + 2 * x2 + x3, y2 = x2 + x3, y3 = x3;
           termCost = jTail + vRes; // Layer-1 is lexicographic: bBrake = 0

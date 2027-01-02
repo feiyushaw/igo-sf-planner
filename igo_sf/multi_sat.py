@@ -938,7 +938,7 @@ class MultiSatSolver:
                 "terminalTail": [], "tailTGrid": [], "brakeCertTraj": [], "lyap": None,
             }
         else:
-            tr = evaluate_terminal(term_mode, x_end, w, b, lf, elapsed, end_clear, env, self, fast_mode=fast_mode)
+            tr = evaluate_terminal(term_mode, x_end, w, b, lf, elapsed, end_clear, roll_env, self, fast_mode=fast_mode)
             term_cost = tr["terminal_cost"]
             term_diag = {
                 "mode": tr["mode"],

@@ -13,6 +13,7 @@ Implements the 4 ablation modes from `docs/optimization_design.md` Section 3:
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .coupled_game import POL_ASSERT, POL_YIELD, step_belief_branch_list
 from .pair import response_bank, step_responses
 from .plant import apply_act_err, held_input, shaped_act_step, step_ad_plant_5ms, step_ad_plant_fast
 from .prng import clamp
@@ -256,8 +257,8 @@ def compute_forwarding_residual_lyapunov(
     )
     q_lat = max(0.0, q_lat)
 
-    # Penalize speed deficit (v < v_road) & residual acceleration via exact P_lon
-    dv = min(0.0, v - float(v_road))
+    # Signed longitudinal velocity error ensures strict positive definiteness P_lon > 0 for all (dv, a) != (0, 0)
+    dv = v - float(v_road)
     q_lon = max(0.0, pvv * dv * dv + 2.0 * pva * dv * a + paa * a * a)
 
     q_quad = q_lat + q_lon
@@ -297,16 +298,12 @@ def run_braking_invariant_gate(
     fast_mode: bool = False,
     elapsed_n: float = 0.0,
 ) -> Dict[str, Any]:
-    """Layer 1: Braking-Invariant Safety Gate (Recursive Feasibility Certificate).
+    """Layer 1: Jerk-Limited Braking Feasibility Gate.
 
-    From terminal state `x_n`, certifies that a jerk-limited emergency stop to `v = 0`
-    remains collision-free (OBB gap > hard, curb margin > hard) and within lateral
-    acceleration limits `|a_y| <= a_y,max`.
-
-    In `fast_mode=True`, applies a conservative analytical precheck first: if the road
-    is flat, heading/curvature are small, curb margins are generous, no interactive peer
-    is active, and no obstacle lies within braking distance + safety margin, fast-passes
-    with zero rollout overhead.
+    From terminal state `x_n`, runs a deterministic discrete-time closed-loop jerk-limited
+    emergency stop rollout to `v = 0` and verifies collision-free OBB/curb clearance and
+    `|a_y| <= a_y,max` (continuing dual Yield/Assert dynamic branches synchronously whenever
+    coupled belief-space interaction is active).
     """
     p = env["p"]
     m = env["m"]
@@ -335,10 +332,20 @@ def run_braking_invariant_gate(
     )
 
     _ensure_road_coverage(solver, p, s_n + d_min + 15.0)
-    brake_env = {**env, "brake": True, "target": None, "predictNoise": False}
+    coupled_live = bool(env.get("_coupledObsLive") and env.get("_obsAssert") is not None)
+    if coupled_live:
+        loc_obs_y = [dict(o) for o in env["obs"]]
+        loc_obs_a = [dict(o) for o in env["_obsAssert"]]
+        brake_env = {**env, "obs": loc_obs_y, "_obsAssert": loc_obs_a, "brake": True, "target": None, "predictNoise": False}
+        roll_road = solver.turn_road if p.get("turnAt") else solver.ad_road
+    else:
+        loc_obs_y = []
+        loc_obs_a = []
+        brake_env = {**env, "brake": True, "target": None, "predictNoise": False}
+        roll_road = None
 
-    # Two-stage acceleration: conservative analytical precheck when fast_mode=True.
-    if fast_mode and not peer:
+    # Two-stage acceleration: conservative analytical precheck when fast_mode=True (only when static/no coupled interaction).
+    if fast_mode and not peer and not coupled_live:
         turn_at = p.get("turnAt")
         left_bound = AD_RIGHT_TURN_DIV_L if (turn_at and (s_n + d_min + 4.0) >= float(turn_at)) else AD_ROAD_L_MAX
         ay_n = v_n * v_n * abs(k_n)
@@ -422,6 +429,9 @@ def run_braking_invariant_gate(
 
         if bank is not None:
             step_responses(bank, peer, x, t_cur + dt + act_delay)
+        if coupled_live:
+            step_belief_branch_list(loc_obs_y, POL_YIELD, x[0], x[1], x[2], roll_road, dt)
+            step_belief_branch_list(loc_obs_a, POL_ASSERT, x[0], x[1], x[2], roll_road, dt)
 
         law = solver.forward(x, b, w, lf, dt, brake_env, geo, 0.0, t_cur)
         u = law["u"]
@@ -519,13 +529,33 @@ def run_nominal_terminal_rollout(
         float(p.get("v_cruise", 10.0)),
     )
 
-    tail_env = {
-        **env,
-        "pol": pol_nom,
-        "brake": False,
-        "end": s_tail_end,
-        "predictNoise": False,
-    }
+    coupled_live = bool(env.get("_coupledObsLive") and env.get("_obsAssert") is not None)
+    if coupled_live:
+        loc_obs_y = [dict(o) for o in env["obs"]]
+        loc_obs_a = [dict(o) for o in env["_obsAssert"]]
+        obs_w_pair = env.get("_obsWeights") or [(0.5, 0.5)] * len(loc_obs_y)
+        roll_road = solver.turn_road if p.get("turnAt") else solver.ad_road
+        tail_env = {
+            **env,
+            "obs": loc_obs_y,
+            "_obsAssert": loc_obs_a,
+            "pol": pol_nom,
+            "brake": False,
+            "end": s_tail_end,
+            "predictNoise": False,
+        }
+    else:
+        loc_obs_y = []
+        loc_obs_a = []
+        obs_w_pair = []
+        roll_road = None
+        tail_env = {
+            **env,
+            "pol": pol_nom,
+            "brake": False,
+            "end": s_tail_end,
+            "predictNoise": False,
+        }
 
     hard = float(m["hard"])
     obs_pref = min(hard + float(m["obsSpan"]), hard + 0.48)
@@ -562,6 +592,7 @@ def run_nominal_terminal_rollout(
         "steering": 0.0,
         "centering": 0.0,
         "turnUse": 0.0,
+        "response": 0.0,
     }
 
     last_finite_x = list(x)
@@ -617,6 +648,14 @@ def run_nominal_terminal_rollout(
 
         if bank is not None:
             step_responses(bank, peer, x, t_cur + h + act_delay)
+        if coupled_live:
+            sr_y = step_belief_branch_list(loc_obs_y, POL_YIELD, s, l, v, roll_road, h)
+            sr_a = step_belief_branch_list(loc_obs_a, POL_ASSERT, s, l, v, roll_road, h)
+            soc_sum = sum(
+                obs_w_pair[idx_o][0] * sr_y[idx_o] + obs_w_pair[idx_o][1] * sr_a[idx_o]
+                for idx_o in range(len(loc_obs_y))
+            ) + float(geo.get("cvarRate", 0.0))
+            tail_terms["response"] += wh * soc_sum / (1.0 + 0.20 * t_cur * t_cur)
 
         law = solver.forward(x, b, w, lf, h, tail_env, geo, 0.0, t_cur)
         u = law["u"]

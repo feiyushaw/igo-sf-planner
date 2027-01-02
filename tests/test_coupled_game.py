@@ -93,6 +93,38 @@ class TestCoupledGame(unittest.TestCase):
         self.assertLess(res_unc["minGap"], res_pol["minGap"] - 0.15)
         self.assertGreater(res_unc["branchScore"], res_pol["branchScore"] + 500.0)
 
+    def test_terminal_continues_dual_branch_belief_interaction(self) -> None:
+        """Layer-1 Braking Feasibility Gate & Layer-2 Nominal Tail MUST continue the evolved
+        dual Yield/Assert branches from the main rollout rather than reverting to open-loop."""
+        eng = WorkbenchEngine(preset_index=36)
+        eng.set_param("igo_terminal_mode", 3)
+        ctrl = eng.ad_multi_sat
+        env_base = eng.ad_planner["lastPlan"]["best"]["env"]
+        initial = {"x": [10.0, 0.0, 10.5, 0.0, 0.0, 0.0], "w": 0.0, "b": [0.0, 0.0], "lf": 0.0}
+        # Place a dynamic cut-in vehicle near the horizon end (s_end = 36m) so the conflict happens
+        # inside Layer-1 Braking Gate & Layer-2 Nominal Tail (t > t_main)!
+        rg = ctrl.build_road_speed_grid(10.0, 42.0, env_base["p"])
+        pol_straight = ctrl.make_policy(0, [0.0] * 6, [1.0] * 6, list(env_base["pol"]["cArr"]), rg, env_base["p"]["v_cruise"])
+        obs_unc = {
+            "id": 98, "s": 24.5, "l": 2.10, "wx": 24.5, "wy": 2.10, "bx": 1.0, "by": 0.0,
+            "len": 4.5, "wid": 1.9, "vx": 7.5, "vy": 0.0, "vDes": 7.5,
+            "originL": 2.45, "targetL": 0.0, "dynMode": "cut_in",
+            "politeness": 0.45, "wYield": 0.50, "wAssert": 0.50,
+            "aabbS": 2.25, "aabbL": 0.95, "rBound": 2.44,
+        }
+        obs_pol = {**obs_unc, "politeness": 0.80, "wYield": 0.92, "wAssert": 0.08}
+        env_unc = {**env_base, "obs": [obs_unc], "end": 30.0, "pol": pol_straight, "brake": False}
+        env_pol = {**env_base, "obs": [obs_pol], "end": 30.0, "pol": pol_straight, "brake": False}
+
+        res_unc = ctrl.rollout(initial, env_unc, fast_mode=False)
+        res_pol = ctrl.rollout(initial, env_pol, fast_mode=False)
+        # Because Layer-1/2 continue the dual belief branches, uncertain belief sees a tighter
+        # terminal tail gap & higher terminalCost than converged polite belief!
+        td_unc = res_unc["terminalDiag"]
+        td_pol = res_pol["terminalDiag"]
+        self.assertLess(td_unc["tailMinGap"], td_pol["tailMinGap"] - 0.15)
+        self.assertGreater(td_unc["terminalCost"], td_pol["terminalCost"])
+
     def test_coupled_game_c_vs_python_exact_parity(self) -> None:
         if not fast_accel.is_native_available():
             self.skipTest("Native C accelerator not available")
@@ -106,16 +138,19 @@ class TestCoupledGame(unittest.TestCase):
             "b": list(eng.rt["actState"]),
             "lf": float(eng.rt["s"][1]),
         }
-        for fm in (True, False):
-            rc = fast_accel.run_native_rollout(ctrl, initial, env, 2, risk, fast_mode=fm)
-            orig = fast_accel._LIB
-            fast_accel._LIB = None
-            try:
-                rp = ctrl.rollout(initial, env, fast_mode=fm)
-            finally:
-                fast_accel._LIB = orig
-            self.assertEqual(rc["valid"], rp["valid"])
-            self.assertLess(abs(rc["branchScore"] - rp["branchScore"]), 1e-8)
+        for tm in (2, 3):
+            env_tm = {**env, "p": {**env["p"], "igo_terminal_mode": tm}}
+            for fm in (True, False):
+                rc = fast_accel.run_native_rollout(ctrl, initial, env_tm, tm, risk, fast_mode=fm)
+                orig = fast_accel._LIB
+                fast_accel._LIB = None
+                try:
+                    rp = ctrl.rollout(initial, env_tm, fast_mode=fm)
+                finally:
+                    fast_accel._LIB = orig
+                self.assertEqual(rc["valid"], rp["valid"], f"tm={tm} fm={fm}")
+                self.assertEqual(rc["terminalDiag"]["brakeSafe"], rp["terminalDiag"]["brakeSafe"], f"tm={tm} fm={fm}")
+                self.assertLess(abs(rc["branchScore"] - rp["branchScore"]), 1e-8, f"tm={tm} fm={fm}")
 
     def test_preset_36_multi_car_coupled_game_and_gmm_closed_loop(self) -> None:
         eng = WorkbenchEngine(preset_index=36)

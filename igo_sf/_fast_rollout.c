@@ -1085,7 +1085,7 @@ static void eval_lyap_c(const double xe[6], double l_nom, double v_road, double 
     double pva = qv / (2.0 * b0);
     double paa = (qa + 2.0 * pva) / (2.0 * b1);
     double pvv = b0 * paa + b1 * pva;
-    double dv = v < v_road ? (v - v_road) : 0.0;
+    double dv = v - v_road;
     double q_lon = pvv * dv * dv + 2.0 * pva * dv * a + paa * a * a;
     if (q_lon < 0.0) q_lon = 0.0;
 
@@ -1107,7 +1107,8 @@ static double nominal_l_target_c(const double x_n[6], const PeerC *peer) {
 
 static void eval_terminal_c(
     const double x_n[6], double w_n, const double b_n[2], double lf_n, double elapsed_n,
-    double end_clear, const RolloutParamsC *rp, const RoadC *rd, const ObsC *obs, int n_obs,
+    double end_clear, const RolloutParamsC *rp, const RoadC *rd,
+    const ObsC *obs, const ObsC *obs_assert, int n_obs, int coupled_live,
     const PeerC *peer, const PolicyC *pol,
     double *out_tail_X, double *out_tail_t, int max_tail,
     double *out_brake_X, int max_brake,
@@ -1157,7 +1158,7 @@ static void eval_terminal_c(
         int need_sim = 1;
         if (vn <= 0.15) {
             need_sim = 0;
-        } else if (fast_m && peer->peer_mode == 0 && fabs(x_n[4]) < 0.12 && fabs(kr0) < 0.015) {
+        } else if (fast_m && peer->peer_mode == 0 && !coupled_live && fabs(x_n[4]) < 0.12 && fabs(kr0) < 0.015) {
             double c_left = AD_ROAD_L_MAX - (x_n[1] + H_WID);
             double c_right = (x_n[1] - H_WID) - AD_ROAD_L_MIN;
             double c_min = c_left < c_right ? c_left : c_right;
@@ -1184,6 +1185,12 @@ static void eval_terminal_c(
                 for (int j = 1; j < n_st; j++) step_resp_bank_c(bank_b, peer, xb, 0.05 * j, rp->k_veh);
                 step_resp_bank_c(bank_b, peer, xb, elapsed_n + rp->act_delay, rp->k_veh);
             }
+            ObsC brk_y[32], brk_a[32];
+            if (coupled_live && obs_assert != NULL) {
+                for (int oi = 0; oi < n_obs; oi++) { brk_y[oi] = obs[oi]; brk_a[oi] = obs_assert[oi]; }
+            }
+            const ObsC *brk_obs_y = (coupled_live && obs_assert != NULL) ? brk_y : obs;
+            const ObsC *brk_obs_a = (coupled_live && obs_assert != NULL) ? brk_a : NULL;
             double b_mc = 99.0, b_ay = 0.0;
             double hard_chk = rp->hard + (fast_m ? 0.015 : 0.0);
             double ay_lim = rp->ay_max * (fast_m ? 1.05 : 1.03);
@@ -1197,13 +1204,18 @@ static void eval_terminal_c(
                     out->n_brake++;
                 }
                 GeoC gb;
-                clearance_c(xb, rd, obs, NULL, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank_b, elapsed_n + t_loc, rp->k_veh, fast_m, 0, &gb);
+                clearance_c(xb, rd, brk_obs_y, brk_obs_a, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank_b, elapsed_n + t_loc, rp->k_veh, fast_m, coupled_live, &gb);
                 if (gb.mg < brake_mg) brake_mg = gb.mg;
                 if (gb.mc < b_mc) b_mc = gb.mc;
                 double ay = xb[2] * xb[2] * fabs(xb[5]);
                 if (ay > b_ay) b_ay = ay;
                 if (xb[2] <= 1e-3) break;
                 if (peer->peer_mode == 2) step_resp_bank_c(bank_b, peer, xb, elapsed_n + t_loc + dt_b + rp->act_delay, rp->k_veh);
+                if (coupled_live && obs_assert != NULL) {
+                    double sr_tmp[32];
+                    step_coupled_branch_c(brk_y, n_obs, 0.85, xb, rd, dt_b, sr_tmp);
+                    step_coupled_branch_c(brk_a, n_obs, 0.05, xb, rd, dt_b, sr_tmp);
+                }
                 double kr_b = road_k_c(rd, xb[0]);
                 double d_b = 1.0 - kr_b * xb[1]; if (d_b < 0.35) d_b = 0.35;
                 double k_eq = clamp_d(kr_b / d_b, -rp->k_lim, rp->k_lim);
@@ -1297,6 +1309,12 @@ static void eval_terminal_c(
         for (int j = 1; j < n_st; j++) step_resp_bank_c(bank_t, peer, xt, 0.05 * j, rp->k_veh);
         step_resp_bank_c(bank_t, peer, xt, elapsed_n + rp->act_delay, rp->k_veh);
     }
+    ObsC tail_y[32], tail_a[32];
+    if (coupled_live && obs_assert != NULL) {
+        for (int oi = 0; oi < n_obs; oi++) { tail_y[oi] = obs[oi]; tail_a[oi] = obs_assert[oi]; }
+    }
+    const ObsC *tail_obs_y = (coupled_live && obs_assert != NULL) ? tail_y : obs;
+    const ObsC *tail_obs_a = (coupled_live && obs_assert != NULL) ? tail_a : NULL;
 
     double obs_pref = rp->hard + (rp->obs_span < 0.48 ? rp->obs_span : 0.48);
     double curb_pref = rp->hard + 0.28;
@@ -1311,7 +1329,7 @@ static void eval_terminal_c(
         double t_cur = elapsed_n + tau_loc;
         double disc = exp(-beta * tau_loc);
         GeoC gt;
-        clearance_c(xt, rd, obs, NULL, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank_t, t_cur, rp->k_veh, fast_m, 0, &gt);
+        clearance_c(xt, rd, tail_obs_y, tail_obs_a, n_obs, rp->hard, rp->obs_span, rp->curb_span, rp->delay, rp->act_delay, peer, bank_t, t_cur, rp->k_veh, fast_m, coupled_live, &gt);
         if (gt.mg < tail_mg) tail_mg = gt.mg;
         if (!fast_m && out_tail_X && out_tail_t && out->n_tail < max_tail) {
             for (int j = 0; j < 6; j++) out_tail_X[out->n_tail * 6 + j] = xt[j];
@@ -1336,6 +1354,16 @@ static void eval_terminal_c(
             + 0.24 * dl * dl + 2.4 * rt_pen * rt_pen
         );
         if (peer->peer_mode == 2) step_resp_bank_c(bank_t, peer, xt, t_cur + h + rp->act_delay, rp->k_veh);
+        if (coupled_live && obs_assert != NULL) {
+            double sr_y[32], sr_a[32];
+            step_coupled_branch_c(tail_y, n_obs, 0.85, xt, rd, h, sr_y);
+            step_coupled_branch_c(tail_a, n_obs, 0.05, xt, rd, h, sr_a);
+            double soc_sum = gt.cvar_rate;
+            for (int oi = 0; oi < n_obs; oi++) {
+                soc_sum += tail_y[oi].w_yield * sr_y[oi] + tail_y[oi].w_assert * sr_a[oi];
+            }
+            j_tail += wh * soc_sum / (1.0 + 0.20 * t_cur * t_cur);
+        }
         double ut[2], lfn, limt;
         forward_c(xt, bt, wt, lft, h, &rp_tail, &pol_nom, rd, peer, &gt, 0.0, t_cur, ut, &lfn, &limt);
         j_tail += disc * 1.8 * fabs(ut[1] - wt);
@@ -1626,7 +1654,7 @@ void rollout_c(
     out->t_obstacle = t_obs; out->t_edge = t_edge; out->t_follow_drop = follow_drop;
     out->t_l2_clear = l2_clear; out->t_ay_int = ay_int; out->t_rturn_int = rturn_int; out->t_v_loss_int = v_loss_int;
 
-    eval_terminal_c(xe, w, b, lf, elapsed, end_clear, rp, rd, obs, n_obs, peer, pol, out_tail_X, out_tail_t, max_tail, out_brake_X, max_brake, out);
+    eval_terminal_c(xe, w, b, lf, elapsed, end_clear, rp, rd, obs_use, obs_assert_use, n_obs, coupled_on, peer, pol, out_tail_X, out_tail_t, max_tail, out_brake_X, max_brake, out);
 }
 
 /* Multi-core GCD parallel batch rollout (evaluates N policies in 1 C call across all CPU cores!) */

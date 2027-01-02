@@ -1,5 +1,6 @@
 """Phase 4 tests: Apple Metal GPU backend compilation, fallback safety, and live parity (when GPU accessible)."""
 
+import sys
 import unittest
 
 from igo_sf import fast_accel, metal_accel
@@ -8,12 +9,19 @@ from igo_sf.workbench import WorkbenchEngine
 
 
 class TestMetalGpuBackend(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "Apple Metal.framework requires macOS")
     def test_metal_dylib_compiles_and_loads(self) -> None:
         lib = metal_accel._load_metal_lib()
         self.assertIsNotNone(lib, "libmetal_rollout.dylib should compile and load on macOS")
         dev_name = metal_accel.get_metal_device_name()
         self.assertIsInstance(dev_name, str)
         self.assertGreater(len(dev_name), 0)
+
+    def test_metal_unavailable_clean_fallback_on_non_macos(self) -> None:
+        if sys.platform == "darwin":
+            return
+        self.assertFalse(metal_accel.is_metal_available())
+        self.assertEqual(metal_accel.get_metal_device_name(), "Unavailable")
 
     def test_compute_backend_switch_and_batch_samples(self) -> None:
         eng = WorkbenchEngine(preset_index=2)

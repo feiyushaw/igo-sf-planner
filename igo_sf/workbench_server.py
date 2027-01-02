@@ -56,7 +56,15 @@ def dispatch_request(
                 return int(HTTPStatus.OK), "application/javascript; charset=utf-8", UI_JS_PATH.read_bytes()
             if path == "/original":
                 if not ORIG_HTML_PATH.exists():
-                    return _json_response({"error": "Original HTML not found"}, HTTPStatus.NOT_FOUND)
+                    # Root HTML is intentionally untracked on main; redirect to hosted standalone Pages demo.
+                    body = (
+                        '<!doctype html><html><head>'
+                        '<meta http-equiv="refresh" content="0;url=https://feiyushaw.github.io/igo-sf-planner/">'
+                        '</head><body>Redirecting to standalone demo: '
+                        '<a href="https://feiyushaw.github.io/igo-sf-planner/">https://feiyushaw.github.io/igo-sf-planner/</a>'
+                        '</body></html>'
+                    ).encode("utf-8")
+                    return int(HTTPStatus.OK), "text/html; charset=utf-8", body
                 html_text = ORIG_HTML_PATH.read_text(encoding="utf-8")
                 switch_pill = (
                     '<a href="/" onclick="this.href=\'/\';if(location.hash)this.href=\'/\'+location.hash;" '

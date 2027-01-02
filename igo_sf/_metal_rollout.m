@@ -817,18 +817,28 @@ kernel void metal_batch_rollout(
         float vd = max(0.0f, vr - x[2]) / max(3.0f, vr);
         term_cost = max(0.05f, end_clear) * 0.85f * dl * dl + 6.0f * x[4] * x[4] + 120.0f * dk * dk + 1.20f * vd * vd + 0.08f * x[3] * x[3];
     } else {
-        /* Mode 3: Layer 1 two-tier braking gate */
+        /* Mode 3: Layer 1 jerk-limited braking feasibility gate (continues dual belief branches when coupled) */
         if (p.term_mode == 3 && x[2] > 0.15f) {
             float xb[6]; for (int j = 0; j < 6; j++) xb[j] = x[j];
             float wb = w, bb[2] = { b[0], b[1] }, t_loc = 0.0f;
             float bmg = 99.0f, bmc = 99.0f, bay = 0.0f;
             float dt_b = 0.05f;
+            MetalObs brk_y[16], brk_a[16];
+            if (coupled_on) {
+                for (int oi = 0; oi < p.n_obs; oi++) { brk_y[oi] = loc_obs_y[oi]; brk_a[oi] = loc_obs_a[oi]; }
+            }
             for (int it = 0; it < 140; it++) {
-                float gm, gc, gl, gr, gf;
-                clearance_m(xb, elapsed + t_loc, p, rX, rY, rTh, rK, obs, gm, gc, gl, gr, gf);
+                float gm, gc, gl, gr, gf, gcvar = 0.0f;
+                if (coupled_on) clearance_m_coupled(xb, p, rX, rY, rTh, rK, brk_y, brk_a, p.n_obs, gm, gc, gl, gr, gf, gcvar);
+                else clearance_m(xb, elapsed + t_loc, p, rX, rY, rTh, rK, obs, gm, gc, gl, gr, gf);
                 bmg = min(bmg, gm); bmc = min(bmc, gc);
                 bay = max(bay, xb[2] * xb[2] * fabs(xb[5]));
                 if (xb[2] <= 1e-3f) break;
+                if (coupled_on) {
+                    float sr_tmp[16];
+                    step_coupled_branch_m(brk_y, p.n_obs, 0.85f, xb, p, rX, rY, rTh, rK, dt_b, sr_tmp);
+                    step_coupled_branch_m(brk_a, p.n_obs, 0.05f, xb, p, rX, rY, rTh, rK, dt_b, sr_tmp);
+                }
                 float krb = eval_road_k(xb[0], p);
                 float keq = clamp_f(krb / max(0.35f, 1.0f - krb * xb[1]), -p.k_lim, p.k_lim);
                 float wdes = sat_c2_f(3.2f * (keq - xb[5]) - 0.6f * xb[4] + 0.002f * gf, p.eps * 0.8f);
@@ -858,7 +868,7 @@ kernel void metal_batch_rollout(
                 b_brake = gv + cv + av + vv + kv;
             }
         }
-        /* Layer 2: Frozen nominal rollout (NOMINAL_C) */
+        /* Layer 2: Frozen nominal rollout (NOMINAL_C, continues dual belief branches when coupled) */
         float t_tail = clamp_f(p.term_tail_sec, 0.5f, 4.0f);
         float beta = max(0.0f, p.term_beta);
         float xt[6]; for (int j = 0; j < 6; j++) xt[j] = x[j];
@@ -866,13 +876,18 @@ kernel void metal_batch_rollout(
         float nom_c[9]; for (int d = 0; d < 9; d++) nom_c[d] = NOMINAL_C[d];
         float s_tail_end = x[0] + max(35.0f, (p.v_cruise + 4.0f) * t_tail + 20.0f);
         tail_mg = 99.0f;
+        MetalObs tail_y[16], tail_a[16];
+        if (coupled_on) {
+            for (int oi = 0; oi < p.n_obs; oi++) { tail_y[oi] = loc_obs_y[oi]; tail_a[oi] = loc_obs_a[oi]; }
+        }
         for (int it = 0; it < 42; it++) {
             if (tau_loc >= t_tail - 1e-6f) break;
             float ht = min(0.10f, t_tail - tau_loc);
             float t_cur = elapsed + tau_loc;
             float disc = exp(-beta * tau_loc);
-            float gm, gc, gl, gr, gf;
-            clearance_m(xt, t_cur, p, rX, rY, rTh, rK, obs, gm, gc, gl, gr, gf);
+            float gm, gc, gl, gr, gf, gcvar = 0.0f;
+            if (coupled_on) clearance_m_coupled(xt, p, rX, rY, rTh, rK, tail_y, tail_a, p.n_obs, gm, gc, gl, gr, gf, gcvar);
+            else clearance_m(xt, t_cur, p, rX, rY, rTh, rK, obs, gm, gc, gl, gr, gf);
             tail_mg = min(tail_mg, gm);
             float ay = xt[2] * xt[2] * fabs(xt[5]);
             float dO = max(0.0f, obs_pref - gm), dC = max(0.0f, curb_pref - gc);
@@ -889,6 +904,14 @@ kernel void metal_batch_rollout(
                 + 2.4f * (vd * vd) / max(9.0f, v_des * v_des)
                 + 0.24f * dl * dl + 2.4f * rt_pen * rt_pen
             );
+            if (coupled_on) {
+                float sr_y[16], sr_a[16];
+                step_coupled_branch_m(tail_y, p.n_obs, 0.85f, xt, p, rX, rY, rTh, rK, ht, sr_y);
+                step_coupled_branch_m(tail_a, p.n_obs, 0.05f, xt, p, rX, rY, rTh, rK, ht, sr_a);
+                float soc_sum = gcvar;
+                for (int oi = 0; oi < p.n_obs; oi++) soc_sum += tail_y[oi].w_yield * sr_y[oi] + tail_y[oi].w_assert * sr_a[oi];
+                j_tail += disc * ht * soc_sum / (1.0f + 0.20f * t_cur * t_cur);
+            }
             float ut[2], lfn, limt;
             forward_m(xt, bt, wt, lft, ht, 0.0f, s_tail_end, gf, p, nom_c, l_nom, l_nom, l_nom, v_des, ut, lfn, limt);
             j_tail += disc * 1.8f * fabs(ut[1] - wt);
@@ -926,7 +949,7 @@ kernel void metal_batch_rollout(
         float pva = qv / (2.0f * b0);
         float paa = (0.08f + 2.0f * pva) / (2.0f * b1);
         float pvv = b0 * paa + b1 * pva;
-        float dv = min(0.0f, xt[2] - vr_e);
+        float dv = xt[2] - vr_e;
         float q_lon = max(0.0f, pvv * dv * dv + 2.0f * pva * dv * xt[3] + paa * xt[3] * xt[3]);
 
         lvlat = log(1.0f + q_lat);

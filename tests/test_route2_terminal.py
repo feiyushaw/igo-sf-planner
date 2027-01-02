@@ -141,10 +141,16 @@ class TestRoute2TerminalEval(unittest.TestCase):
         k_road = 0.025
         l_nom = -0.4
         k_eq = k_road / (1.0 - k_road * l_nom)
-        ly_crv = compute_forwarding_residual_lyapunov([30.0, l_nom, 12.0, 0.0, 0.0, k_eq], l_nom, 10.0, k_road)
+        ly_crv = compute_forwarding_residual_lyapunov([30.0, l_nom, 10.0, 0.0, 0.0, k_eq], l_nom, 10.0, k_road)
         self.assertAlmostEqual(ly_crv["v_res"], 0.0, places=12)
         self.assertAlmostEqual(ly_crv["v_lat"], 0.0, places=12)
         self.assertAlmostEqual(ly_crv["v_lon"], 0.0, places=12)
+
+        # Strict positive-definiteness for overspeed (v = 12 > v_road = 10, a = 0) as well as underspeed
+        ly_over = compute_forwarding_residual_lyapunov([30.0, l_nom, 12.0, 0.0, 0.0, k_eq], l_nom, 10.0, k_road)
+        self.assertAlmostEqual(ly_over["v_lat"], 0.0, places=12)
+        self.assertGreater(ly_over["v_lon"], 0.0)
+        self.assertGreater(ly_over["v_res"], 0.0)
 
         # 2. Exact coordinate check and strict positivity under perturbations.
         # 2. Exact algebraic Lyapunov equation residual A^T P + P A + Q = 0 across speeds
@@ -305,7 +311,7 @@ class TestRoute2TerminalEval(unittest.TestCase):
             self.assertEqual(len(tail_exact["terminal_tail"]), len(tail_exact["tail_t_grid"]))
             self.assertEqual(
                 set(tail_exact["tail_terms"].keys()),
-                {"obstacle", "edge", "hard", "ay", "speed", "steering", "centering", "turnUse"},
+                {"obstacle", "edge", "hard", "ay", "speed", "steering", "centering", "turnUse", "response"},
             )
 
             tail_fast = run_nominal_terminal_rollout(
