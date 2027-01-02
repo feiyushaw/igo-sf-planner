@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "igo-sf-planner"
+version = "0.9.0b1"
+description = "Saturation-Forwarding Information-Geometric Optimization (IGO-SF) motion planner, joint (l,v) soft-EM GMM, belief-space coupled Stackelberg game, and interactive autonomous driving workbench."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+authors = [{ name = "feiyushaw" }]
+keywords = [
+    "autonomous-driving",
+    "motion-planning",
+    "igo",
+    "nonlinear-control",
+    "saturation-forwarding",
+    "lyapunov",
+    "stackelberg-game",
+    "metal-gpu",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/feiyushaw/igo-sf-planner"
+Repository = "https://github.com/feiyushaw/igo-sf-planner"
+Demo = "https://feiyushaw.github.io/igo-sf-planner/"
+
+[project.scripts]
+igo-sf = "igo_sf.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["igo_sf"]
+
+[tool.uv]
+package = true

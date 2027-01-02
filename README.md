@@ -3,6 +3,7 @@
 **Saturation-Forwarding Information-Geometric Optimization (IGO-SF) Motion Planner & Interactive Autonomous Driving Workbench**
 
 [![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-0891b2?style=flat-square)](https://feiyushaw.github.io/igo-sf-planner/)
+[![Status](https://img.shields.io/badge/Status-v0.9--beta-7c3aed?style=flat-square)](docs/optimization_design.md)
 [![Zero Dependencies](https://img.shields.io/badge/Python-3.9%2B%20stdlib%20only-2563eb?style=flat-square)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669?style=flat-square)](LICENSE)
 
@@ -44,40 +45,47 @@
 
 ---
 
-## Quick Start
+## Quick Start (Managed with `uv`)
 
-### 1. Launch Interactive Web Workbench (Python + Native C / Metal GPU Backend)
+This project uses [`uv`](https://docs.astral.sh/uv/) for Python version management (`.python-version` pinned to `3.13`, compatible with Python `>=3.9`) with **zero third-party runtime dependencies**.
+
+### 1. Sync Environment & Launch Interactive Web Workbench
 ```bash
-# Default preset #0 on http://127.0.0.1:8765
-python3 run.py --serve
+# Sync virtual environment & install editable `igo-sf` CLI
+uv sync
 
-# Or via module entrypoint on Preset #36 (Multi-Car Belief-Space Coupled Game)
-python3 -m igo_sf --serve --preset 36
+# Launch Web Workbench (default preset #0 on http://127.0.0.1:8765)
+uv run igo-sf --serve
+
+# Launch directly on Preset #36 (Multi-Car Belief-Space Coupled Game)
+uv run igo-sf --serve --preset 36
 ```
 
 ### 2. Headless CLI Simulation & Preset Inspection
 ```bash
 # List all 37 presets and 4 controllers
-python3 -m igo_sf --list
+uv run igo-sf --list
 
 # Run headless simulation with Mode 3 (3-layer terminal) and print KPIs
-python3 run.py --preset 2 --terminal-mode 3 --duration 4.0
+uv run igo-sf --preset 2 --terminal-mode 3 --duration 4.0
 ```
 
 ### 3. Run Unit Tests & Benchmarks
 ```bash
-# Full 48-test suite (zero pip packages required)
-python3 -m unittest discover -s tests -v
+# Full 48-test suite
+uv run python -m unittest discover -s tests -v
 
 # 4-way ablation (GMM-IGO x Belief-Space Coupled Game across 5 presets)
-python3 benchmarks/bench_gmm_game_ablation.py
+uv run python benchmarks/bench_gmm_game_ablation.py
 
 # 11-preset x 3-mode parallel golden regression gate
-python3 benchmarks/run_golden_suite.py
+uv run python benchmarks/run_golden_suite.py
 
 # CPU-C (GCD) vs Apple Silicon Metal GPU throughput benchmark (macOS)
-python3 benchmarks/bench_cpu_vs_metal.py
+uv run python benchmarks/bench_cpu_vs_metal.py
 ```
+
+> Plain `python3 run.py --serve` or `python3 -m igo_sf --serve` also works directly without `uv` since runtime dependencies are empty (`dependencies = []`).
 
 ---
 
@@ -103,9 +111,12 @@ python3 benchmarks/bench_cpu_vs_metal.py
 
 ```text
 igo-sf-planner/
-├── run.py                          # CLI entrypoint (--serve / --list / headless KPIs)
+├── pyproject.toml                  # PEP 621 project metadata & `igo-sf` CLI entrypoint (uv-managed)
+├── uv.lock                         # Reproducible uv lockfile
+├── .python-version                 # Default Python version managed by uv (3.13)
+├── run.py                          # Convenience CLI wrapper -> `igo_sf.cli:main`
 ├── igo_sf/                         # Core Python package (stdlib-only)
-│   ├── __main__.py                 # Enables `python3 -m igo_sf`
+│   ├── __main__.py / cli.py        # `uv run igo-sf` / `python -m igo_sf` CLI
 │   ├── multi_sat.py                # IGO-SF main planner & lane/pair orchestration
 │   ├── gmm_igo.py                  # Joint (l, v) Soft-EM 3-component GMM-IGO
 │   ├── coupled_game.py             # Belief-Space dual-branch Stackelberg game & Bayesian tracker
@@ -120,9 +131,10 @@ igo-sf-planner/
 │   └── workbench.py / workbench_server.py / workbench_ui.html / workbench_client.js
 ├── tests/                          # 7 test suites (48 tests covering Python, C & Metal GPU parity)
 ├── benchmarks/                     # Ablation, golden regression & CPU-vs-Metal benchmarks
-├── docs/optimization_design.md     # Architecture & mathematical design notes
+├── docs/optimization_design.md     # Full theory mapping, math specs & v1.0 roadmap
 ├── scripts/build_standalone_html.py # Standalone GitHub Pages HTML builder
 └── .github/workflows/ci.yml        # GitHub Actions CI (Ubuntu + macOS)
 ```
 
 > **Branch layout**: `main` tracks clean source code only (no large compiled HTML binaries); the live browser demo is hosted on the orphan `gh-pages` branch.
+> **Detailed mathematical & architectural specification**: see [docs/optimization_design.md](docs/optimization_design.md).

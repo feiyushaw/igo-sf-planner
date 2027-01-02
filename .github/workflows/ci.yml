@@ -14,10 +14,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.11"
-      - name: Run full unit test suite (zero external dependencies)
-        run: python3 -m unittest discover -s tests -v
-      - name: Verify CLI preset listing
-        run: python3 -m igo_sf --list
+          enable-cache: true
+      - name: Sync project environment with uv
+        run: uv sync --frozen
+      - name: Run full unit test suite (zero runtime dependencies)
+        run: uv run python -m unittest discover -s tests -v
+      - name: Verify CLI entrypoint
+        run: uv run igo-sf --list

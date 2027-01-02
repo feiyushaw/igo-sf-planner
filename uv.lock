@@ -1,0 +1,8 @@
+version = 1
+revision = 5
+requires-python = ">=3.9"
+
+[[package]]
+name = "igo-sf-planner"
+version = "0.9.0b1"
+source = { editable = "." }
